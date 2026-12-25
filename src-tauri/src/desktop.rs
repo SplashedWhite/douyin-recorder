@@ -242,15 +242,32 @@ pub fn request_exit(app: &AppHandle) {
     });
 }
 
+pub struct StartupFailure(pub String);
+
 #[tauri::command]
-pub fn get_lifecycle_status(state: tauri::State<AppState>) -> LifecycleStatus {
-    state.lifecycle.status()
+pub fn get_lifecycle_status(app: AppHandle) -> Result<LifecycleStatus, String> {
+    if let Some(error) = app.try_state::<StartupFailure>() {
+        return Err(error.0.clone());
+    }
+    app.try_state::<AppState>()
+        .map(|state| state.lifecycle.status())
+        .ok_or_else(|| "录制服务尚未初始化".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn startup_failure_is_visible_without_an_initialized_database() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        app.manage(StartupFailure("读取设置失败（settings.json）".into()));
+        let message = get_lifecycle_status(app.handle().clone()).err().unwrap();
+        assert!(message.contains("settings.json"));
+    }
 
     struct FakeDesktop {
         window: Cell<bool>,

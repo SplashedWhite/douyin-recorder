@@ -1,4 +1,4 @@
-use crate::segments::{ManifestReader, SegmentOutput};
+use crate::segments::{ManifestReader, SegmentChanges, SegmentOutput};
 use crate::AppHandle;
 use tauri::{Emitter, Manager};
 use tokio::sync::watch;
@@ -19,22 +19,24 @@ pub async fn monitor(
     mut stop: watch::Receiver<bool>,
     work: std::sync::Arc<crate::lifecycle::Operation>,
 ) -> Result<(), String> {
-    let mut reader = ManifestReader::default();
-    let mut entries = vec![];
-    let mut last_snapshot = String::new();
+    let mut changes = SegmentChanges::default();
     let failure = loop {
         let stopped = *stop.borrow() || stop.has_changed().is_err();
         let observation = (|| -> Result<Vec<i64>, String> {
-            entries.extend(reader.read(&output)?);
             let state = app.state::<crate::AppState>();
+            let auto_convert = state.settings().auto_convert_mp4;
+            // No DB lock, directory enumeration or snapshot on unchanged ticks.
+            if !changes.poll(&output, auto_convert)? {
+                return Ok(vec![]);
+            }
             let db = state.db.lock().map_err(|e| e.to_string())?;
             // A queued row is a promise to start a worker. Roll back the entire
             // batch if any later observation or claim fails before dispatch.
             let transaction = db.conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            db.observe_segments(task_id, &output, &entries)
+            db.observe_segment_files(task_id, &output, &changes.entries, &changes.files)
                 .map_err(|e| e.to_string())?;
             let mut ids = vec![];
-            if state.settings().auto_convert_mp4 {
+            if auto_convert {
                 for segment in db.get_segments(task_id).map_err(|e| e.to_string())? {
                     if segment.status == "completed"
                         && segment.conversion_state == "idle"
@@ -47,12 +49,9 @@ pub async fn monitor(
                 }
             }
             let task = db.get_task(task_id).map_err(|e| e.to_string())?;
-            let snapshot = serde_json::to_string(&task).map_err(|e| e.to_string())?;
             transaction.commit().map_err(|e| e.to_string())?;
-            if snapshot != last_snapshot {
-                let _ = app.emit("recording-segments-changed", task);
-                last_snapshot = snapshot;
-            }
+            changes.committed();
+            let _ = app.emit("recording-segments-changed", task);
             Ok(ids)
         })();
         let failure = match observation {

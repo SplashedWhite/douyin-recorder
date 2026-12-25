@@ -95,11 +95,25 @@ impl Database {
         output: &SegmentOutput,
         entries: &[ManifestEntry],
     ) -> Result<()> {
-        let task = self.get_task(task_id)?;
         let files = output
             .files()
             .map_err(rusqlite::Error::InvalidParameterName)?;
-        for (&index, path) in &files {
+        self.observe_segment_files(task_id, output, entries, &files)
+    }
+
+    pub fn observe_segment_files(
+        &self,
+        task_id: i64,
+        output: &SegmentOutput,
+        entries: &[ManifestEntry],
+        files: &std::collections::BTreeMap<u32, std::path::PathBuf>,
+    ) -> Result<()> {
+        let start_time: String = self.conn.query_row(
+            "SELECT start_time FROM record_tasks WHERE id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )?;
+        for (&index, path) in files {
             let start = entries
                 .iter()
                 .find(|entry| entry.index == index)
@@ -109,7 +123,7 @@ impl Database {
                 task_id,
                 index,
                 &path.to_string_lossy(),
-                &segment_time(&task.start_time, start),
+                &segment_time(&start_time, start),
             )?;
         }
         for segment in self.get_segments(task_id)? {
@@ -122,7 +136,7 @@ impl Database {
             {
                 self.conn.execute(
                     "UPDATE record_segments SET start_time = ?2 WHERE id = ?1",
-                    params![segment.id, segment_time(&task.start_time, entry.start)],
+                    params![segment.id, segment_time(&start_time, entry.start)],
                 )?;
                 // A manifest entry is emitted just before the output handle closes.
                 // The next file can only exist after that close has completed.
@@ -130,7 +144,7 @@ impl Database {
                     self.close_segment(
                         segment.id,
                         "completed",
-                        &segment_time(&task.start_time, entry.end),
+                        &segment_time(&start_time, entry.end),
                     )?;
                 }
             }
@@ -301,11 +315,12 @@ mod tests {
         assert!(db.claim_segment_conversion(segments[1].id).unwrap());
         assert!(db.has_running_tasks().unwrap());
         assert!(db.has_running_tasks_for_room(room).unwrap());
-        assert!(db.running_room_ids().unwrap().contains(&room));
+        assert!(!db.recording_room_ids().unwrap().contains(&room));
+        assert!(!db.has_unfinished_recording(room).unwrap());
         db.finish_segment_conversion(segments[1].id, &Err("模拟失败".into()))
             .unwrap();
         assert!(!db.has_running_tasks().unwrap());
-        assert!(db.running_room_ids().unwrap().is_empty());
+        assert!(db.recording_room_ids().unwrap().is_empty());
     }
 
     #[test]
@@ -318,17 +333,33 @@ mod tests {
         let task = db.add_task(room, "manual").unwrap();
         let output = SegmentOutput::new(dir.path(), "record", 60);
         db.set_segment_output(task, &output).unwrap();
+        std::fs::create_dir_all(Path::new(&output.manifest_path).parent().unwrap()).unwrap();
+        let mut changes = crate::segments::SegmentChanges::default();
+        let mut observe = || {
+            assert!(changes.poll(&output, false).unwrap());
+            db.observe_segment_files(task, &output, &changes.entries, &changes.files)
+                .unwrap();
+            changes.committed();
+            db.get_segments(task).unwrap()
+        };
         std::fs::write(output.path(1), b"data").unwrap();
-        let entries = vec![ManifestEntry {
-            index: 1,
-            start: 0.0,
-            end: 60.5,
-        }];
-        db.observe_segments(task, &output, &entries).unwrap();
-        assert_eq!(db.get_segments(task).unwrap()[0].status, "recording");
+        let first = "record_part001.flv,0,60.5\n";
+        std::fs::write(&output.manifest_path, first).unwrap();
+        assert_eq!(observe()[0].status, "recording");
         std::fs::write(output.path(2), b"next").unwrap();
-        db.observe_segments(task, &output, &entries).unwrap();
-        assert_eq!(db.get_segments(task).unwrap()[0].status, "completed");
+        assert_eq!(observe()[0].status, "completed");
+        // The CSV can also arrive after the next file has already opened.
+        std::fs::write(output.path(3), b"third").unwrap();
+        assert_eq!(observe()[1].status, "recording");
+        std::fs::write(
+            &output.manifest_path,
+            format!("{first}record_part002.flv,60.5,121\n"),
+        )
+        .unwrap();
+        let segments = observe();
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[1].status, "completed");
+        assert_eq!(segments[2].status, "recording");
         db.delete_task(task).unwrap();
         assert!(db.get_segments(task).unwrap().is_empty());
         assert!(db.get_segment_output(task).unwrap().is_none());

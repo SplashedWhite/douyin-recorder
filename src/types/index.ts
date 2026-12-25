@@ -25,6 +25,8 @@ export interface RecordTask {
   id: number
   room_id: number
   status: 'waiting' | 'recording' | 'finalizing' | 'completed' | 'interrupted' | 'failed'
+  conversion_state: RecordSegment['conversion_state']
+  conversion_error: string | null
   start_time: string
   end_time: string | null
   file_path: string | null

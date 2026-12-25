@@ -511,8 +511,8 @@ impl Recorder {
             .map_err(|e| e.to_string())
     }
 
-    // Send every stop request before awaiting any completion, including records
-    // already converting or committing their final database update.
+    // Send every stop request before awaiting any completion. Background
+    // conversions are tracked separately by the lifecycle guard.
     pub fn request_stop_all_for_exit(&self) -> Result<Vec<Completion>, String> {
         let mut records = self.active_records.lock().map_err(|e| e.to_string())?;
         let mut completions = Vec::with_capacity(records.len());
@@ -1324,8 +1324,7 @@ mod tests {
             parser: DouyinParser::new(),
             auto_recorder: AutoRecorder::new(),
             recoveries: crate::recovery::Recoveries::default(),
-            #[cfg(test)]
-            test_settings: None,
+            settings: Default::default(),
             start_lock: tokio::sync::Mutex::new(()),
             lifecycle: Default::default(),
         };

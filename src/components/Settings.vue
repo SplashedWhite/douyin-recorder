@@ -357,7 +357,7 @@
           当前: {{ store.settings.db_path }}
         </div>
         <div class="db-current hint-warn" v-if="hasRunningTasks">
-          有任务正在录制或结束处理中，请等待结束后再迁移。
+          请等待录制、收尾和文件转换结束后再迁移数据库。
         </div>
       </div>
     </div>
@@ -392,7 +392,8 @@ const saving = ref(false)
 const migrating = ref(false)
 const migrationTarget = ref('')
 const hasRunningTasks = computed(() => store.tasks.some(task =>
-  task.status === 'recording' || task.status === 'finalizing' || task.segments?.some(segment => ['queued', 'converting'].includes(segment.conversion_state))
+  task.status === 'recording' || task.status === 'finalizing' || ['queued', 'converting'].includes(task.conversion_state)
+  || task.segments?.some(segment => ['queued', 'converting'].includes(segment.conversion_state))
 ) || Object.values(store.recoveries || {}).some(status => ['confirming', 'waiting', 'starting'].includes(status.phase)))
 const version = ref('')
 const logInfo = ref<RecordingLogInfo | null>(null)

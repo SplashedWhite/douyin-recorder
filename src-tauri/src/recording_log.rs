@@ -292,13 +292,13 @@ impl RecordingLogger {
     }
 }
 
-pub fn initialize() {
+pub fn initialize(settings: &crate::settings::AppSettings) {
     LOGGER.get_or_init(|| {
         Arc::new(RecordingLogger::new(
             crate::settings::default_db_dir().join("logs"),
         ))
     });
-    configure(&crate::settings::load_settings());
+    configure(settings);
     event(
         "INFO",
         "application_started",
@@ -1012,8 +1012,7 @@ mod tests {
             parser: crate::DouyinParser::new(),
             auto_recorder: crate::AutoRecorder::new(),
             recoveries: crate::recovery::Recoveries::default(),
-            #[cfg(test)]
-            test_settings: None,
+            settings: Default::default(),
             start_lock: tokio::sync::Mutex::new(()),
             lifecycle: Default::default(),
         };

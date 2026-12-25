@@ -13,19 +13,21 @@ function evaluate(source, dependencies) {
   return exports
 }
 
-async function fixture(recording, recordingWarnings = {}) {
+async function fixture(recording, recordingWarnings = {}, conversionState) {
   const source = readFileSync(new URL('../src/components/RoomList.vue', import.meta.url), 'utf8')
   const { descriptor } = parse(source)
   const script = compileScript(descriptor, { id: 'room-test' })
   const template = compileTemplate({ source: descriptor.template.content, filename: 'RoomList.vue', id: 'room-test', compilerOptions: { bindingMetadata: script.bindings } })
   assert.deepEqual(template.errors, [])
-  const stopped = [], cancelled = []
+  const stopped = [], cancelled = [], started = []
   const room = { id: 1, anchor_name: '主播', room_title: '直播', is_live: true, auto_monitor_mode: 'continuous', auto_record_enabled: true }
+  const previous = { id: 10, room_id: 1, status: conversionState ? 'completed' : 'finalizing', conversion_state: conversionState }
   const store = vue.reactive({
-    rooms: [room], tasks: [{ id: 10, room_id: 1, status: 'finalizing' }, ...(recording ? [{ id: 11, room_id: 1, status: 'recording' }] : [])],
-    recoveries: { 1: { recovery_id: 5, task_id: recording ? 11 : 10, phase: recording ? 'recording' : 'confirming', revision: 2 } },
+    rooms: [room], tasks: [previous, ...(recording ? [{ id: 11, room_id: 1, status: 'recording' }] : [])],
+    recoveries: conversionState ? {} : { 1: { recovery_id: 5, task_id: recording ? 11 : 10, phase: recording ? 'recording' : 'confirming', revision: 2 } },
     recordingWarnings, settings: {}, loading: false, isRefreshingAll: false,
     async cancelRecovery(id) { cancelled.push(id) },
+    async startRecord(id) { started.push(id) },
     async stopRecord(id) { stopped.push(id); return { status: 'completed' } },
   })
   const helpers = evaluate(readFileSync(new URL('../src/utils/recovery.ts', import.meta.url), 'utf8'), {})
@@ -46,8 +48,20 @@ async function fixture(recording, recordingWarnings = {}) {
       return () => name === 'el-dialog' ? null : vue.h(name === 'el-button' ? 'button' : 'div', attrs, [slots.header?.(), slots.default?.()])
     } })
   }
-  return { html: (await renderToString(app)).replace(/<!--[\s\S]*?-->/g, ''), state, stopped, cancelled, room }
+  return { html: (await renderToString(app)).replace(/<!--[\s\S]*?-->/g, ''), state, started, stopped, cancelled, room }
 }
+
+test('queued and running MP4 conversions leave the record button enabled', async () => {
+  for (const conversion of ['queued', 'converting']) {
+    const { html, state, started, room } = await fixture(false, {}, conversion)
+    const button = html.match(/<button[^>]*class="record-btn"[^>]*>/)?.[0]
+    assert.ok(button)
+    assert.doesNotMatch(button, /disabled/)
+    assert.doesNotMatch(html, /收尾中/)
+    await state.toggleRecord(room)
+    assert.deepEqual(started, [1])
+  }
+})
 
 test('only the current recording shows its health warning', async () => {
   const warnings = { 10: '旧任务已停止', 11: '录制进度已停滞' }

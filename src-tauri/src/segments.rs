@@ -121,6 +121,49 @@ pub struct ManifestReader {
     pending: Vec<u8>,
 }
 
+/// FFmpeg numbers live outputs consecutively. Keep only changes that have not
+/// reached the database and CSV rows still waiting for the next file to open.
+#[derive(Default)]
+pub struct SegmentChanges {
+    reader: ManifestReader,
+    last_index: u32,
+    dirty: bool,
+    auto_convert: bool,
+    pub files: BTreeMap<u32, PathBuf>,
+    pub entries: Vec<ManifestEntry>,
+}
+
+impl SegmentChanges {
+    pub fn poll(&mut self, output: &SegmentOutput, auto_convert: bool) -> Result<bool, String> {
+        let batch = self.reader.read(output)?;
+        self.dirty |= !batch.is_empty() || self.auto_convert != auto_convert;
+        self.auto_convert = auto_convert;
+        self.entries.extend(batch);
+        // An output cannot be converted before its first observation. Older
+        // segments may already be MP4s or have been moved by the user.
+        while let Some(index) = self.last_index.checked_add(1) {
+            let path = PathBuf::from(output.path(index));
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    self.files.insert(index, path);
+                    self.last_index = index;
+                    self.dirty = true;
+                }
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(format!("检查分段文件失败: {error}")),
+            }
+        }
+        Ok(self.dirty)
+    }
+
+    pub fn committed(&mut self) {
+        self.files.clear();
+        self.entries.retain(|entry| entry.index >= self.last_index);
+        self.dirty = false;
+    }
+}
+
 impl ManifestReader {
     pub fn read_all(output: &SegmentOutput) -> Result<Vec<ManifestEntry>, String> {
         let mut reader = Self::default();
@@ -208,6 +251,39 @@ pub fn segment_time(start_time: &str, offset: f64) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn live_poll_tracks_only_new_files_waits_for_rollover_and_retries_uncommitted_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = SegmentOutput::new(dir.path(), "test", 60);
+        std::fs::create_dir_all(Path::new(&output.manifest_path).parent().unwrap()).unwrap();
+        std::fs::write(output.path(1), b"first").unwrap();
+        std::fs::write(output.path(999), b"orphan").unwrap();
+        let mut progress = SegmentChanges::default();
+        assert!(progress.poll(&output, false).unwrap());
+        assert_eq!(progress.files.keys().copied().collect::<Vec<_>>(), [1]);
+        progress.committed();
+        assert!(!progress.poll(&output, false).unwrap());
+        std::fs::write(&output.manifest_path, b"test_part001.flv,0,60\n").unwrap();
+        assert!(progress.poll(&output, false).unwrap());
+        progress.committed();
+        assert!(!progress.poll(&output, false).unwrap());
+        assert_eq!(progress.entries.len(), 1);
+        std::fs::write(output.path(2), b"second").unwrap();
+        std::fs::write(output.path(3), b"third").unwrap();
+        for _ in 0..2 {
+            assert!(progress.poll(&output, false).unwrap());
+            assert_eq!(progress.files.keys().copied().collect::<Vec<_>>(), [2, 3]);
+            assert_eq!(progress.entries.len(), 1);
+        }
+        progress.committed();
+        assert!(progress.entries.is_empty());
+        assert!(!progress.poll(&output, false).unwrap());
+        assert!(progress.poll(&output, true).unwrap());
+        progress.committed();
+        assert!(!progress.poll(&output, true).unwrap());
+        assert!(output.files().unwrap().contains_key(&999));
+    }
 
     #[test]
     fn reads_incremental_csv_with_unicode_commas_percent_and_partial_writes() {

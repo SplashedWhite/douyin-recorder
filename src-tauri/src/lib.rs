@@ -92,17 +92,20 @@ struct AppState {
     recoveries: recovery::Recoveries,
     start_lock: AsyncMutex<()>,
     lifecycle: Arc<lifecycle::Lifecycle>,
-    #[cfg(test)]
-    test_settings: Option<AppSettings>,
+    settings: std::sync::RwLock<AppSettings>,
 }
 
 impl AppState {
     fn settings(&self) -> AppSettings {
-        #[cfg(test)]
-        if let Some(settings) = &self.test_settings {
-            return settings.clone();
-        }
-        settings::load_settings()
+        self.settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    // Writers hold the database lock and publish only after a successful save.
+    fn publish_settings(&self, settings: AppSettings) {
+        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = settings;
     }
 }
 
@@ -510,7 +513,13 @@ async fn finalize_recording_exit(
         }
     }
     let mut status = classify_recording(original_size, &exit, verification);
-    let mut final_path = original_path.clone();
+    let final_path = original_path;
+    let auto_convert = segment_output.is_none()
+        && status == "completed"
+        && final_path
+            .as_deref()
+            .is_some_and(|path| path.ends_with(".flv"))
+        && state.settings().auto_convert_mp4;
     let mut final_size = original_size;
     let mut message = match status {
         "completed" if exit.manually_stopped => Some("录制已停止".to_string()),
@@ -539,7 +548,7 @@ async fn finalize_recording_exit(
         message = Some(format!("{cause}，已停止本次录制，{result}"));
     }
     if let Some(output) = segment_output {
-        let result = segment_runtime::finish_segments(&app, task_id, status, work).await;
+        let result = segment_runtime::finish_segments(&app, task_id, status, work.clone()).await;
         let db = state.db.lock().map_err(|e| e.to_string())?;
         if let Err(error) = result {
             // FFmpeg has stopped. Discover any last files without trusting the CSV.
@@ -565,26 +574,6 @@ async fn finalize_recording_exit(
             ));
         } else {
             final_size = db.segment_total_size(task_id).map_err(|e| e.to_string())?;
-        }
-    } else if status == "completed"
-        && state.settings().auto_convert_mp4
-        && final_path
-            .as_deref()
-            .is_some_and(|path| path.ends_with(".flv"))
-    {
-        let path = final_path.clone().unwrap_or_default();
-        match conversion::remux(path).await {
-            Ok((mp4_path, mp4_size)) => {
-                final_path = Some(mp4_path);
-                final_size = mp4_size;
-            }
-            Err(error) => {
-                message = Some(format!(
-                    "{}；自动转换 MP4 失败，已保留 FLV: {}",
-                    message.unwrap_or_else(|| "录制已完成".to_string()),
-                    error
-                ));
-            }
         }
     }
     recording_log::event(
@@ -616,7 +605,7 @@ async fn finalize_recording_exit(
             rate_limited,
         )
     };
-    let (final_task, room) = if apply_policy {
+    let (mut final_task, room) = if apply_policy {
         db.finish_task_and_automation(task_id, status, final_path.as_deref(), final_size, &room)
             .map_err(|e| e.to_string())?
     } else {
@@ -624,11 +613,42 @@ async fn finalize_recording_exit(
             .map_err(|e| e.to_string())?;
         (db.get_task(task_id).map_err(|e| e.to_string())?, room)
     };
-    if final_path != original_path {
-        if let Some(source) = original_path {
-            if let Err(error) = std::fs::remove_file(source) {
-                message = Some(format!("MP4 已保存，原 FLV 删除失败: {error}"));
-            }
+    // Reserve the file before releasing the DB lock, then let the original
+    // lifecycle guard keep exit waiting without reserving the room.
+    if let Some(work) = work.filter(|_| auto_convert) {
+        if let Err(error) = conversion::queue_task(&db, &mut final_task) {
+            // The recording has already been committed. Still publish the
+            // completion and monitoring state if the conversion cannot queue.
+            let warning = format!("自动转换排队失败，已保留 FLV: {error}");
+            recording_log::event(
+                "WARN",
+                "auto_conversion_queue_failed",
+                Some(task_id),
+                Some(room_id),
+                json!({"error":error}),
+            );
+            emit_recording_event(
+                &app,
+                final_task.clone(),
+                None,
+                "conversion_finished",
+                Some(warning),
+            );
+        } else {
+            let conversion_app = app.clone();
+            tokio::spawn(async move {
+                let _work = work;
+                if let Err(error) = conversion::convert_claimed_task(conversion_app, task_id).await
+                {
+                    recording_log::event(
+                        "WARN",
+                        "auto_conversion_failed",
+                        Some(task_id),
+                        Some(room_id),
+                        json!({"error":error}),
+                    );
+                }
+            });
         }
     }
     if apply_policy {
@@ -740,7 +760,7 @@ async fn start_record_from_info_inner(
     if (if recovery.is_some() {
         db.has_capturing_tasks_for_room(room_id)
     } else {
-        db.has_running_tasks_for_room(room_id)
+        db.has_unfinished_recording(room_id)
     })
     .map_err(fatal)?
     {
@@ -1000,7 +1020,7 @@ fn handle_check_error(
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let mut room = db.get_room(snapshot.id).map_err(|e| e.to_string())?;
     let running = db
-        .has_running_tasks_for_room(room.id)
+        .has_unfinished_recording(room.id)
         .map_err(|e| e.to_string())?
         || state.recoveries.busy(room.id);
     if !auto_policy::accepts_check(&room, snapshot.auto_record_revision, running, Utc::now()) {
@@ -1067,7 +1087,7 @@ async fn check_auto_room(app: &AppHandle, mut snapshot: LiveRoom) -> Result<(), 
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let room = db.get_room(snapshot.id).map_err(|e| e.to_string())?;
         let running = db
-            .has_running_tasks_for_room(room.id)
+            .has_unfinished_recording(room.id)
             .map_err(|e| e.to_string())?
             || state.recoveries.busy(room.id);
         if !auto_policy::accepts_check(&room, snapshot.auto_record_revision, running, Utc::now()) {
@@ -1131,7 +1151,7 @@ fn auto_tick(app: &AppHandle, pending: &AutoChecks) -> Result<Vec<LiveRoom>, Str
     {
         return Ok(vec![]);
     }
-    let running_rooms = db.running_room_ids().map_err(|e| e.to_string())?;
+    let running_rooms = db.recording_room_ids().map_err(|e| e.to_string())?;
     let mut candidates = Vec::new();
     let now = Local::now();
     let utc = now.with_timezone(&Utc);
@@ -1448,7 +1468,7 @@ async fn delete_room(
                 .has_running_tasks_for_room(id)
                 .map_err(|e| e.to_string())?
         {
-            return Err("该房间正在录制或结束处理中，请先停止录制".to_string());
+            return Err("请等待该房间的录制、收尾和文件转换结束后再删除直播间".into());
         }
         if cascade == Some(true) {
             db.delete_room_cascade(id).map_err(|e| e.to_string())?;
@@ -1541,21 +1561,18 @@ async fn start_record(
                 json!({"trigger": "manual", "stage": "live_check", "error": error.to_string(), "rate_limited": error.is_rate_limited()}));
             error.to_string()
         })?;
-    apply_live_info(&state, room_id, &info)?;
+    let room = apply_live_info(&state, room_id, &info)?;
     state.lifecycle.ensure_running()?;
     if !info.is_live {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        let task_id = db.add_task(room_id, "manual").map_err(|e| e.to_string())?;
-        db.update_task_status(task_id, "waiting")
-            .map_err(|e| e.to_string())?;
+        emit_auto_recording_event(&app, room, "state_changed", None);
         recording_log::event(
             "INFO",
             "recording_not_live",
-            Some(task_id),
+            None,
             Some(room_id),
             json!({"trigger": "manual"}),
         );
-        return Err("主播未开播，任务已创建但未开始录制".to_string());
+        return Err("主播未开播，如需开播后自动录制，请开启该房间的自动录制".into());
     }
     start_record_from_info(&app, &state, room_id, &info, "manual", None)
         .await
@@ -1573,12 +1590,13 @@ fn delete_task(state: State<AppState>, id: i64) -> Result<(), String> {
     if task.status == "recording" || task.status == "finalizing" {
         return Err("该任务正在录制或结束处理中，请先停止录制".to_string());
     }
-    if task
-        .segments
-        .iter()
-        .any(|segment| matches!(segment.conversion_state.as_str(), "queued" | "converting"))
+    if matches!(task.conversion_state.as_str(), "queued" | "converting")
+        || task
+            .segments
+            .iter()
+            .any(|segment| matches!(segment.conversion_state.as_str(), "queued" | "converting"))
     {
-        return Err("分段正在转换，请等待完成后再删除记录".into());
+        return Err("文件正在排队或转换，请等待完成后再删除记录".into());
     }
     db.delete_task(id).map_err(|e| e.to_string())
 }
@@ -1673,64 +1691,17 @@ async fn stop_record(
 async fn convert_to_mp4(app: AppHandle, task_id: i64) -> Result<String, String> {
     let state = app.state::<AppState>();
     let _operation = state.lifecycle.operation()?;
-    let task = {
+    {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        let task = db.get_task(task_id).map_err(|e| e.to_string())?;
-        if task.status == "recording" || task.status == "finalizing" {
-            return Err("录制或转换尚未结束，请稍后再试".into());
-        }
-        if task.segment_output.is_some() {
-            return Err("请选择具体分段进行转换".into());
-        }
-        if task
-            .file_path
-            .as_deref()
-            .is_none_or(|path| !path.ends_with(".flv"))
-        {
-            return Err("找不到可转换的 FLV 文件".into());
-        }
-        db.update_task_status(task_id, "finalizing")
-            .map_err(|e| e.to_string())?;
-        emit_recording_event(
-            &app,
-            db.get_task(task_id).map_err(|e| e.to_string())?,
-            None,
-            "conversion_started",
-            None,
-        );
-        task
-    };
-    let source = task.file_path.clone().unwrap();
-    let result = conversion::remux(source.clone()).await;
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    match &result {
-        Ok((path, size)) => {
-            db.finish_task(task_id, &task.status, Some(path), *size)
-                .map_err(|e| e.to_string())?;
-            if let Err(error) = std::fs::remove_file(&source) {
-                emit_recording_event(
-                    &app,
-                    db.get_task(task_id).map_err(|e| e.to_string())?,
-                    None,
-                    "conversion_finished",
-                    Some(format!("MP4 已保存，原 FLV 删除失败: {error}")),
-                );
-            }
-        }
-        Err(error) => {
-            db.update_task_status(task_id, &task.status)
-                .map_err(|e| e.to_string())?;
-            state.lifecycle.record_failure(error.clone());
-        }
+        let mut task = db.get_task(task_id).map_err(|e| e.to_string())?;
+        conversion::queue_task(&db, &mut task)?;
+        emit_recording_event(&app, task, None, "conversion_started", None);
     }
-    emit_recording_event(
-        &app,
-        db.get_task(task_id).map_err(|e| e.to_string())?,
-        None,
-        "conversion_finished",
-        None,
-    );
-    result.map(|(path, _)| path)
+    let result = conversion::convert_claimed_task(app.clone(), task_id).await;
+    if let Err(error) = &result {
+        state.lifecycle.record_failure(error.clone());
+    }
+    result
 }
 
 #[tauri::command]
@@ -1787,10 +1758,21 @@ pub fn run() {
             Some(vec!["--hidden"]),
         ))
         .setup(|app| {
-            recording_log::initialize();
-            let db = Database::new(&settings::get_db_path())?;
+            // Never open or reconcile a fallback database when an existing
+            // settings file is unreadable, even on a hidden startup.
+            let app_settings = match settings::load_settings_from(&settings::settings_path()) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    app.manage(desktop::StartupFailure(format!(
+                        "{error}。未打开数据库，自动录制未启动。请检查设置文件内容和读取权限，修复后重新启动程序。"
+                    )));
+                    desktop::restore_window(app.handle()).map_err(std::io::Error::other)?;
+                    return Ok(());
+                }
+            };
+            recording_log::initialize(&app_settings);
+            let db = Database::new(&settings::get_db_path(&app_settings))?;
             db.reconcile_incomplete_tasks()?;
-            let app_settings = settings::load_settings();
             reconcile_auto_state_on_startup(&db, &app_settings).map_err(std::io::Error::other)?;
             let lifecycle = Arc::new(lifecycle::Lifecycle::default());
             lifecycle.close_to_tray.store(
@@ -1803,8 +1785,7 @@ pub fn run() {
                 parser: DouyinParser::new(),
                 auto_recorder: AutoRecorder::new(),
                 recoveries: crate::recovery::Recoveries::default(),
-                #[cfg(test)]
-                test_settings: None,
+                settings: std::sync::RwLock::new(app_settings.clone()),
                 start_lock: AsyncMutex::new(()),
                 lifecycle,
             });
@@ -1833,7 +1814,7 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" {
+            if window.label() == "main" && window.app_handle().try_state::<AppState>().is_some() {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     desktop::request_close(window.app_handle());

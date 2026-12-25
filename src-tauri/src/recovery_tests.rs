@@ -159,7 +159,7 @@ impl Fixture {
             recoveries: Default::default(),
             start_lock: AsyncMutex::new(()),
             lifecycle: Default::default(),
-            test_settings: Some(settings),
+            settings: std::sync::RwLock::new(settings),
         });
         Self {
             app,
@@ -413,6 +413,27 @@ async fn auto_spawn_failure_pauses_monitoring_after_a_single_task() {
         assert_eq!(tasks[0].status, "failed");
         assert!(!db.has_running_tasks().unwrap());
     }
+}
+
+#[tokio::test]
+async fn offline_manual_start_updates_room_without_creating_waiting_tasks() {
+    let f = Fixture::new(
+        false,
+        vec![(200, offline()), (200, offline())],
+        Duration::ZERO,
+    )
+    .await;
+    for _ in 0..2 {
+        let error = start_record(f.app.handle().clone(), f.app.state(), f.room)
+            .await
+            .unwrap_err();
+        assert!(error.contains("未开播") && error.contains("自动录制"));
+    }
+    let state = f.app.state::<AppState>();
+    let db = state.db.lock().unwrap();
+    assert!(db.get_all_tasks().unwrap().is_empty());
+    let room = db.get_room(f.room).unwrap();
+    assert!(!room.is_live && !room.auto_record_enabled);
 }
 
 #[tokio::test]
@@ -749,6 +770,160 @@ async fn retry_after_query_failure_succeeds_and_cancelled_response_cannot_start_
     assert_eq!(db.get_task(first.id).unwrap().status, "interrupted");
     assert!(db.get_room(f.room).unwrap().auto_record_enabled);
     assert!(!state.auto_recorder.is_due(f.room));
+}
+
+#[tokio::test]
+async fn queued_whole_file_conversion_allows_automatic_restart_but_guards_deletion_and_exit() {
+    let gate = conversion::hold_queue().await;
+    let f = Fixture::with_settings(
+        false,
+        vec![(200, offline()), (200, live()), (200, offline())],
+        Duration::ZERO,
+        |settings| settings.auto_convert_mp4 = true,
+    )
+    .await;
+    let app = f.app.handle();
+    let state = f.app.state::<AppState>();
+    {
+        let db = state.db.lock().unwrap();
+        let mut room = db.get_room(f.room).unwrap();
+        room.auto_monitor_mode = AutoMonitorMode::Continuous;
+        db.save_room_automation(&room).unwrap();
+    }
+    let first = f.start(true, false).await;
+    f.until(|s| !s.recoveries.busy(f.room) && !s.recorder.is_active(first.id))
+        .await;
+    {
+        let mut db = state.db.lock().unwrap();
+        let task = db.get_task(first.id).unwrap();
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.conversion_state, "queued");
+        assert!(!db.has_unfinished_recording(f.room).unwrap());
+        assert!(db.has_running_tasks_for_room(f.room).unwrap());
+        assert!(db
+            .migrate_to(
+                f.dir.path().join("blocked.db").to_str().unwrap(),
+                |_| Ok(())
+            )
+            .is_err());
+    }
+    assert!(delete_task(f.app.state(), first.id).is_err());
+    assert!(delete_room(app.clone(), f.app.state(), f.room, Some(true))
+        .await
+        .is_err());
+    assert!(convert_to_mp4(app.clone(), first.id).await.is_err());
+    let snapshot = auto_tick(app, &AutoChecks::new()).unwrap().pop().unwrap();
+    check_auto_room(app, snapshot).await.unwrap();
+    f.until(|s| !s.recoveries.busy(f.room) && !s.recorder.has_active_records().unwrap())
+        .await;
+    let before = state.db.lock().unwrap().get_room(f.room).unwrap();
+    let tasks = state.db.lock().unwrap().get_all_tasks().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks
+        .iter()
+        .all(|t| t.status == "completed" && t.conversion_state == "queued"));
+    assert_ne!(tasks[0].file_path, tasks[1].file_path);
+    state.lifecycle.begin_exit();
+    let handle = app.clone();
+    let mut shutdown = tokio::spawn(async move { desktop::finish_pending_work(&handle).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut shutdown)
+            .await
+            .is_err()
+    );
+    drop(gate);
+    tokio::time::timeout(Duration::from_secs(15), shutdown)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let db = state.db.lock().unwrap();
+    assert!(!db.has_running_tasks().unwrap());
+    for task in tasks {
+        let finished = db.get_task(task.id).unwrap();
+        assert_eq!(finished.end_time, task.end_time);
+        assert_eq!(finished.conversion_state, "idle");
+        assert!(finished.file_path.unwrap().ends_with(".mp4"));
+    }
+    assert_eq!(
+        db.get_room(f.room).unwrap().auto_record_revision,
+        before.auto_record_revision
+    );
+}
+
+#[tokio::test]
+async fn manual_conversion_keeps_capture_outcome_and_allows_new_recording_even_on_failure() {
+    let gate = conversion::hold_queue().await;
+    let f = Fixture::new(false, vec![(200, offline())], Duration::ZERO).await;
+    let state = f.app.state::<AppState>();
+    let source = f.dir.path().join("invalid.flv");
+    std::fs::write(&source, b"preserve me").unwrap();
+    let task = {
+        let db = state.db.lock().unwrap();
+        let task = db.add_task(f.room, "manual").unwrap();
+        db.finish_task(task, "interrupted", source.to_str(), 11)
+            .unwrap();
+        task
+    };
+    let app = f.app.handle().clone();
+    let worker = tokio::spawn(async move { convert_to_mp4(app, task).await });
+    f.until(|s| {
+        s.db.lock()
+            .unwrap()
+            .get_task(task)
+            .unwrap()
+            .conversion_state
+            == "queued"
+    })
+    .await;
+    let next = f.start(false, false).await;
+    assert_ne!(next.id, task);
+    drop(gate);
+    assert!(worker.await.unwrap().is_err());
+    f.idle().await;
+    let db = state.db.lock().unwrap();
+    let old = db.get_task(task).unwrap();
+    assert_eq!(old.status, "interrupted");
+    assert_eq!(old.conversion_state, "failed");
+    assert!(old.conversion_error.is_some());
+    assert_eq!(std::fs::read(&source).unwrap(), b"preserve me");
+    assert_eq!(db.get_task(next.id).unwrap().status, "completed");
+    assert!(!db.has_running_tasks().unwrap());
+}
+
+#[tokio::test]
+async fn mp4_database_failure_preserves_both_files_and_releases_the_task() {
+    let f = Fixture::new(false, vec![], Duration::ZERO).await;
+    let state = f.app.state::<AppState>();
+    let id = {
+        let db = state.db.lock().unwrap();
+        let id = db.add_task(f.room, "manual").unwrap();
+        db.finish_task(id, "completed", Some(&f.input), 123)
+            .unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER reject_mp4 BEFORE UPDATE OF file_path ON record_tasks
+             WHEN NEW.file_path LIKE '%.mp4'
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+            )
+            .unwrap();
+        id
+    };
+    let error = convert_to_mp4(f.app.handle().clone(), id)
+        .await
+        .unwrap_err();
+    assert!(error.contains("test write failure"), "{error}");
+    let db = state.db.lock().unwrap();
+    let task = db.get_task(id).unwrap();
+    assert_eq!(task.conversion_state, "failed");
+    assert_eq!(task.status, "completed");
+    assert_eq!(task.file_path.as_deref(), Some(f.input.as_str()));
+    assert_eq!(task.file_size, Some(123));
+    assert!(std::path::Path::new(&f.input).is_file());
+    assert!(std::path::Path::new(&f.input)
+        .with_extension("mp4")
+        .is_file());
+    assert!(!db.has_running_tasks().unwrap());
 }
 
 #[tokio::test]

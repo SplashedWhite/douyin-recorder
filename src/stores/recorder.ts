@@ -135,7 +135,7 @@ export const useRecorderStore = defineStore('recorder', () => {
 
         if (payload.reason === 'stream_ended' || payload.reason === 'auto_started') {
           ElMessage.success(payload.message)
-        } else if (payload.reason === 'interrupted') {
+        } else if (payload.reason === 'interrupted' || payload.reason === 'conversion_finished') {
           ElMessage.warning(payload.message)
         } else if (payload.reason === 'failed') {
           ElMessage.error(payload.message)
@@ -331,12 +331,7 @@ export const useRecorderStore = defineStore('recorder', () => {
   }
 
   async function loadSettings() {
-    try {
-      const result = await invoke<AppSettings>('get_settings_cmd')
-      settings.value = result
-    } catch (e) {
-      console.error('加载设置失败:', e)
-    }
+    settings.value = await invoke<AppSettings>('get_settings_cmd')
   }
 
   async function cancelRecovery(roomId: number) {

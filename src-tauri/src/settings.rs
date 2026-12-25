@@ -127,8 +127,7 @@ pub fn settings_path() -> PathBuf {
     default_db_dir().join("settings.json")
 }
 
-pub fn get_db_path() -> PathBuf {
-    let settings = load_settings();
+pub fn get_db_path(settings: &AppSettings) -> PathBuf {
     if settings.db_path.is_empty() {
         default_db_path()
     } else {
@@ -136,16 +135,27 @@ pub fn get_db_path() -> PathBuf {
     }
 }
 
-pub fn load_settings() -> AppSettings {
-    load_settings_from(&settings_path()).unwrap_or_default()
+pub fn load_settings_from(path: &Path) -> Result<AppSettings, String> {
+    Ok(read_existing_settings(path)?.unwrap_or_default())
 }
 
-pub fn load_settings_from(path: &Path) -> Result<AppSettings, String> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => serde_json::from_str(&content).map_err(|e| format!("读取设置失败: {}", e)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppSettings::default()),
-        Err(e) => Err(format!("读取设置失败: {}", e)),
-    }
+// Only a missing file is a first launch. Never echo a raw JSON value in errors.
+pub fn read_existing_settings(path: &Path) -> Result<Option<AppSettings>, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("读取设置失败（{}）: {e}", path.display())),
+    };
+    let settings = serde_json::from_str(&content).map_err(|e| {
+        format!(
+            "读取设置失败（{}），第 {} 行第 {} 列的格式或字段类型有误",
+            path.display(),
+            e.line(),
+            e.column()
+        )
+    })?;
+    validate_settings(&settings).map_err(|e| format!("读取设置失败（{}）: {e}", path.display()))?;
+    Ok(Some(settings))
 }
 
 pub fn validate_settings(settings: &AppSettings) -> Result<(), String> {
@@ -495,6 +505,27 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+    }
+
+    #[test]
+    fn only_missing_settings_use_defaults_and_corrupt_files_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(load_settings_from(&path).unwrap().db_path, "");
+        assert!(!path.exists());
+        for bad in [
+            "",
+            "{",
+            r#"{"auto_check_interval_secs":0}"#,
+            r#"{"auto_convert_mp4":"private-token"}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let error = load_settings_from(&path).unwrap_err();
+            assert!(error.contains("settings.json") && error.contains("读取设置失败"));
+            assert!(!error.contains("private-token"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        assert!(load_settings_from(dir.path()).is_err());
     }
 
     #[test]

@@ -17,7 +17,12 @@ export interface TaskRow {
 export function recordingRows(sessions: RecordTask[]): TaskRow[] {
   return sessions.flatMap<TaskRow>(task => {
     if (!task.segment_output || !task.segments?.length) {
-      return [{ ...task, rowKey: `task-${task.id}` }]
+      return [{
+        ...task, rowKey: `task-${task.id}`,
+        status: ['queued', 'converting'].includes(task.conversion_state) ? 'finalizing' : task.status,
+        conversionState: task.conversion_state,
+        conversionError: task.conversion_error,
+      }]
     }
     return task.segments.filter(segment => !segment.deleted).map(segment => ({
       id: task.id,

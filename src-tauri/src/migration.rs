@@ -8,9 +8,12 @@ pub fn migrate_database(
     settings_path: &Path,
 ) -> Result<String, String> {
     migrate_database_with(state, new_path, |path| {
-        let mut current_settings = settings::load_settings_from(settings_path)?;
+        let mut current_settings =
+            settings::read_existing_settings(settings_path)?.unwrap_or_else(|| state.settings());
         current_settings.db_path = path.to_string_lossy().to_string();
-        settings::save_settings_at(&current_settings, settings_path)
+        settings::save_settings_at(&current_settings, settings_path)?;
+        state.publish_settings(current_settings);
+        Ok(())
     })
 }
 
@@ -38,11 +41,14 @@ pub fn save_settings(
 ) -> Result<AppSettings, String> {
     // Ordinary saves cannot redirect the next startup to a stale or unmigrated database.
     let db = state.db.lock().map_err(|e| e.to_string())?;
+    // Refuse to overwrite an unreadable file, including in release builds.
+    let persisted = settings::read_existing_settings(settings_path)?;
     new_settings.db_path = db.path().to_string_lossy().to_string();
     if !autostart.can_manage() {
         // Debug and release share this file. Ignore a stale or manipulated UI value.
-        new_settings.launch_on_startup =
-            settings::load_settings_from(settings_path)?.launch_on_startup;
+        new_settings.launch_on_startup = persisted
+            .unwrap_or_else(|| state.settings())
+            .launch_on_startup;
     }
     settings::validate_settings(&new_settings)?;
     autostart::save_with_autostart(autostart, new_settings.launch_on_startup, || {
@@ -50,6 +56,7 @@ pub fn save_settings(
     })?;
     // Apply under the same lock as persistence so concurrent saves cannot restore older limits.
     crate::recording_log::configure(&new_settings);
+    state.publish_settings(new_settings.clone());
     Ok(new_settings)
 }
 
@@ -86,8 +93,7 @@ mod tests {
                 parser: DouyinParser::new(),
                 auto_recorder: AutoRecorder::new(),
                 recoveries: crate::recovery::Recoveries::default(),
-                #[cfg(test)]
-                test_settings: None,
+                settings: std::sync::RwLock::new(app_settings),
                 start_lock: AsyncMutex::new(()),
                 lifecycle: Default::default(),
             });
@@ -312,6 +318,29 @@ mod tests {
             assert!(manager.writes.borrow().is_empty());
             assert_eq!(manager.enabled.get(), enabled);
         }
+    }
+
+    #[test]
+    fn failed_save_preserves_last_good_runtime_settings_and_damaged_file() {
+        let fixture = Fixture::new();
+        let manager = FakeAutostart::new(false);
+        let mut edit = fixture.state.settings();
+        edit.quality = "HD1".into();
+        edit.recordings_dir = "recordings".into();
+        save_settings(&fixture.state, edit, &fixture.config, &manager).unwrap();
+        assert_eq!(fixture.state.settings().quality, "HD1");
+        let destination = fixture.dir.path().join("move.db");
+        let migrated = fixture.migrate(&destination).unwrap();
+        assert_eq!(fixture.state.settings().db_path, migrated);
+        std::fs::write(&fixture.config, b"bad json").unwrap();
+        let mut rejected = fixture.state.settings();
+        rejected.recordings_dir = "changed".into();
+        assert!(save_settings(&fixture.state, rejected, &fixture.config, &manager).is_err());
+        assert_eq!(std::fs::read(&fixture.config).unwrap(), b"bad json");
+        let current = fixture.state.settings();
+        assert_eq!(current.quality, "HD1");
+        assert_eq!(current.recordings_dir, "recordings");
+        assert_eq!(current.db_path, migrated);
     }
 
     #[test]

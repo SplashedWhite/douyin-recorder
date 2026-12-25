@@ -36,6 +36,8 @@ pub struct RecordTask {
     pub file_size: Option<i64>,
     pub trigger: String,
     pub recovery_from_task_id: Option<i64>,
+    pub conversion_state: String,
+    pub conversion_error: Option<String>,
     pub segment_output: Option<crate::segments::SegmentOutput>,
     pub segments: Vec<crate::segments::RecordSegment>,
 }
@@ -78,7 +80,7 @@ impl Database {
 
     pub fn has_running_tasks(&self) -> Result<bool> {
         self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM record_tasks WHERE status IN ('recording', 'finalizing')) OR EXISTS(SELECT 1 FROM record_segments WHERE conversion_state IN ('queued', 'converting'))",
+            "SELECT EXISTS(SELECT 1 FROM record_tasks WHERE status IN ('recording', 'finalizing') OR conversion_state IN ('queued', 'converting')) OR EXISTS(SELECT 1 FROM record_segments WHERE conversion_state IN ('queued', 'converting'))",
             [],
             |row| row.get(0),
         )
@@ -263,6 +265,18 @@ impl Database {
                 [],
             )?;
         }
+        if !columns.iter().any(|name| name == "conversion_state") {
+            self.conn.execute(
+                "ALTER TABLE record_tasks ADD COLUMN conversion_state TEXT NOT NULL DEFAULT 'idle'",
+                [],
+            )?;
+        }
+        if !columns.iter().any(|name| name == "conversion_error") {
+            self.conn.execute(
+                "ALTER TABLE record_tasks ADD COLUMN conversion_error TEXT",
+                [],
+            )?;
+        }
         self.init_segments()?;
 
         Ok(())
@@ -438,21 +452,25 @@ impl Database {
         Ok(count)
     }
 
-    /// One snapshot for the scheduler, including conversions that outlive capture.
-    pub fn running_room_ids(&self) -> Result<std::collections::HashSet<i64>> {
+    /// Only capture and its exit decision reserve a room. A remux owns just its file.
+    pub fn recording_room_ids(&self) -> Result<std::collections::HashSet<i64>> {
         let mut statement = self.conn.prepare_cached(
-            "SELECT room_id FROM record_tasks WHERE status IN ('recording', 'finalizing')
-             UNION
-             SELECT t.room_id FROM record_segments s JOIN record_tasks t ON t.id = s.task_id
-             WHERE s.conversion_state IN ('queued', 'converting')",
+            "SELECT room_id FROM record_tasks WHERE status IN ('recording', 'finalizing')",
         )?;
         let rows = statement.query_map([], |row| row.get(0))?;
         rows.collect()
     }
 
+    pub fn has_unfinished_recording(&self, room_id: i64) -> Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM record_tasks WHERE room_id = ?1 AND status IN ('recording', 'finalizing'))",
+            [room_id], |row| row.get(0))
+    }
+
+    /// Deletion, migration and exit must still wait for conversions.
     pub fn has_running_tasks_for_room(&self, room_id: i64) -> Result<bool> {
         let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM record_tasks WHERE room_id = ?1 AND (status IN ('recording', 'finalizing') OR id IN (SELECT task_id FROM record_segments WHERE conversion_state IN ('queued', 'converting')))",
+            "SELECT COUNT(*) FROM record_tasks WHERE room_id = ?1 AND (status IN ('recording', 'finalizing') OR conversion_state IN ('queued', 'converting') OR id IN (SELECT task_id FROM record_segments WHERE conversion_state IN ('queued', 'converting')))",
             [room_id],
             |row| row.get(0),
         )?;
@@ -485,7 +503,7 @@ impl Database {
 
     pub fn get_all_tasks(&self) -> Result<Vec<RecordTask>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, room_id, status, start_time, end_time, file_path, file_size, trigger, recovery_from_task_id FROM record_tasks ORDER BY id DESC"
+            "SELECT id, room_id, status, start_time, end_time, file_path, file_size, trigger, recovery_from_task_id, conversion_state, conversion_error FROM record_tasks ORDER BY id DESC"
         )?;
 
         let tasks = stmt
@@ -500,6 +518,8 @@ impl Database {
                     file_size: row.get(6)?,
                     trigger: row.get(7)?,
                     recovery_from_task_id: row.get(8)?,
+                    conversion_state: row.get(9)?,
+                    conversion_error: row.get(10)?,
                     segment_output: self.get_segment_output(row.get(0)?)?,
                     segments: self.get_segments(row.get(0)?)?,
                 })
@@ -511,7 +531,7 @@ impl Database {
 
     pub fn get_task(&self, id: i64) -> Result<RecordTask> {
         self.conn.query_row(
-            "SELECT id, room_id, status, start_time, end_time, file_path, file_size, trigger, recovery_from_task_id FROM record_tasks WHERE id = ?1",
+            "SELECT id, room_id, status, start_time, end_time, file_path, file_size, trigger, recovery_from_task_id, conversion_state, conversion_error FROM record_tasks WHERE id = ?1",
             [id],
             |row| {
                 Ok(RecordTask {
@@ -524,6 +544,8 @@ impl Database {
                     file_size: row.get(6)?,
                     trigger: row.get(7)?,
                     recovery_from_task_id: row.get(8)?,
+                    conversion_state: row.get(9)?,
+                    conversion_error: row.get(10)?,
                     segment_output: self.get_segment_output(row.get(0)?)?,
                     segments: self.get_segments(row.get(0)?)?,
                 })
@@ -555,6 +577,7 @@ impl Database {
         )
     }
 
+    #[cfg(test)]
     pub fn update_task_status(&self, id: i64, status: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE record_tasks SET status = ?1 WHERE id = ?2",
@@ -598,7 +621,43 @@ impl Database {
         Ok(())
     }
 
+    pub fn claim_task_conversion(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE record_tasks SET conversion_state = 'queued', conversion_error = NULL
+             WHERE id = ?1 AND status IN ('completed', 'interrupted', 'failed')
+             AND conversion_state IN ('idle', 'failed') AND file_path LIKE '%.flv'
+             AND NOT EXISTS (SELECT 1 FROM segment_outputs WHERE task_id = ?1)",
+            [id],
+        )? == 1)
+    }
+
+    pub fn start_task_conversion(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE record_tasks SET conversion_state = 'converting' WHERE id = ?1 AND conversion_state = 'queued'",
+            [id])? == 1)
+    }
+
+    pub fn finish_task_conversion(&self, id: i64, path: &str, size: i64) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE record_tasks SET file_path = ?2, file_size = ?3, conversion_state = 'idle', conversion_error = NULL
+             WHERE id = ?1 AND conversion_state = 'converting'", rusqlite::params![id, path, size])?;
+        if changed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    pub fn fail_task_conversion(&self, id: i64, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE record_tasks SET conversion_state = 'failed', conversion_error = ?2
+             WHERE id = ?1 AND conversion_state IN ('queued', 'converting')",
+            rusqlite::params![id, error],
+        )?;
+        Ok(())
+    }
+
     pub fn reconcile_incomplete_tasks(&self) -> Result<()> {
+        self.conn.execute("UPDATE record_tasks SET conversion_state = 'failed', conversion_error = '上次转换未完成，请检查原文件后重试' WHERE conversion_state IN ('queued', 'converting')", [])?;
         self.recover_segments()?;
         let stale_tasks = {
             let mut stmt = self.conn.prepare(
@@ -834,8 +893,9 @@ mod tests {
                         file_size INTEGER
                     );
                     INSERT INTO live_rooms (platform, room_id, anchor_name)
-                    VALUES ('douyin', 'legacy-room', 'legacy-anchor');
-                    INSERT INTO record_tasks (room_id, status) VALUES (1, 'completed');",
+                    VALUES ('douyin', 'legacy-room', 'legacy-anchor'),
+                           ('douyin', 'legacy-room', 'second-anchor');
+                    INSERT INTO record_tasks (room_id, status) VALUES (1, 'completed'), (2, 'waiting');",
                 )
                 .expect("write legacy schema");
         }
@@ -857,6 +917,8 @@ mod tests {
         assert_eq!(room.auto_record_revision, 0);
         let task = db.get_task(1).expect("read migrated task");
         assert_eq!(task.trigger, "manual");
+        assert_eq!(task.conversion_state, "idle");
+        assert_eq!(task.conversion_error, None);
 
         drop(db);
         let db = Database::new(&db_path).expect("repeat migration");
@@ -866,14 +928,58 @@ mod tests {
         assert!(db.bind_recording_folder(1, "replacement").is_err());
         drop(db);
         let db = Database::new(&db_path).unwrap();
+        db.reconcile_incomplete_tasks().unwrap();
+        assert_eq!(db.get_all_rooms().unwrap().len(), 2);
+        assert_eq!(db.get_room(2).unwrap().room_id, room.room_id);
+        assert_eq!(db.get_room(2).unwrap().anchor_name, "second-anchor");
+        let waiting = db.get_task(2).unwrap();
+        assert_eq!(waiting.room_id, 2);
+        assert_eq!(waiting.status, "waiting");
         assert_eq!(
-            db.get_all_rooms().unwrap()[0].recording_folder.as_deref(),
+            db.get_room(1).unwrap().recording_folder.as_deref(),
             Some("legacy-anchor_legacy-room")
         );
         assert_eq!(db.get_task(1).unwrap().status, "completed");
         drop(db);
         let _ = std::fs::remove_file(db_path);
         let _ = std::fs::remove_dir(temp_dir);
+    }
+
+    #[test]
+    fn restart_releases_stale_conversions_without_reclassifying_recordings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restart.db");
+        let db = Database::new(&path).unwrap();
+        let room = db
+            .add_room_full("douyin", "123", "", "", "", "", false)
+            .unwrap();
+        let mut tasks = Vec::new();
+        for (status, running) in [("completed", false), ("interrupted", true)] {
+            let id = db.add_task(room, "manual").unwrap();
+            db.finish_task(id, status, Some(&format!("{id}.flv")), 123)
+                .unwrap();
+            assert!(db.claim_task_conversion(id).unwrap());
+            if running {
+                assert!(db.start_task_conversion(id).unwrap());
+            }
+            tasks.push(db.get_task(id).unwrap());
+        }
+        drop(db);
+        let db = Database::new(&path).unwrap();
+        db.reconcile_incomplete_tasks().unwrap();
+        db.reconcile_incomplete_tasks().unwrap();
+        assert!(!db.has_running_tasks().unwrap());
+        for task in tasks {
+            let result = db.get_task(task.id).unwrap();
+            assert_eq!(result.status, task.status);
+            assert_eq!(result.file_path, task.file_path);
+            assert_eq!(result.file_size, task.file_size);
+            assert_eq!(result.end_time, task.end_time);
+            assert_eq!(result.conversion_state, "failed");
+            assert!(result.conversion_error.is_some());
+            assert!(db.claim_task_conversion(task.id).unwrap());
+            assert!(db.get_task(task.id).unwrap().conversion_error.is_none());
+        }
     }
 
     #[test]
@@ -987,7 +1093,7 @@ mod tests {
             .is_err());
         assert_eq!(db.get_task(task).unwrap().status, "finalizing");
         assert!(db.has_running_tasks_for_room(id).unwrap());
-        assert!(db.running_room_ids().unwrap().contains(&id));
+        assert!(db.recording_room_ids().unwrap().contains(&id));
         room.id = id;
         room.auto_record_enabled = true;
         room.auto_record_retry_at = Some("2099-01-01T00:00:00Z".into());
@@ -999,6 +1105,6 @@ mod tests {
         assert_eq!(saved_task.file_size, Some(123));
         assert_eq!(saved_room.auto_record_retry_at, room.auto_record_retry_at);
         assert!(!db.has_running_tasks_for_room(id).unwrap());
-        assert!(!db.running_room_ids().unwrap().contains(&id));
+        assert!(!db.recording_room_ids().unwrap().contains(&id));
     }
 }

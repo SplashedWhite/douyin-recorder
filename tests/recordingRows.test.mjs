@@ -31,6 +31,16 @@ test('each segment is a row and stopping the active segment still addresses the 
   assert.equal(task.status, 'recording')
 })
 
+test('single-file conversion locks file actions without keeping the room in finalization', () => {
+  for (const conversion_state of ['queued', 'converting', 'failed']) {
+    const task = session({ status: 'completed', segment_output: null, file_path: 'done.flv', conversion_state })
+    const [row] = recordingRows([task])
+    assert.equal(row.conversionState, conversion_state)
+    assert.equal(row.status, conversion_state === 'failed' ? 'completed' : 'finalizing')
+    assert.equal(task.status, 'completed')
+  }
+})
+
 test('deleted segments stay hidden without showing an extra parent row', () => {
   assert.deepEqual(recordingRows([session({ segments: [segment(1, { deleted: true })] })]), [])
 })

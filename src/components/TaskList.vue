@@ -119,7 +119,7 @@ function getStatusText(status: string, conversionState?: RecordSegment['conversi
   if (conversionState === 'converting') return '转换中'
   if (conversionState === 'failed') return '转换失败 · FLV 已保留'
   const map: Record<string, string> = {
-    waiting: '等待中',
+    waiting: '未开始（旧记录）',
     recording: '录制中',
     finalizing: '结束处理中',
     completed: '已完成',

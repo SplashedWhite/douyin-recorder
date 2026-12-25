@@ -1,6 +1,10 @@
 <template>
   <div id="app">
-    <div class="app-container">
+    <div v-if="startupError" class="startup-error" role="alert">
+      <h2>启动失败</h2>
+      <p>{{ startupError }}</p>
+    </div>
+    <div v-else-if="ready" class="app-container">
       <header class="app-header">
         <div class="header-content">
           <div class="header-left">
@@ -71,6 +75,8 @@ import Settings from './components/Settings.vue'
 
 const store = useRecorderStore()
 const showSettings = ref(false)
+const ready = ref(false)
+const startupError = ref('')
 const lifecycleStatus = ref<LifecycleStatus>({ exiting: false, revision: -1, message: null })
 let unlistenLifecycle: UnlistenFn | undefined
 
@@ -92,13 +98,19 @@ async function openLatestRelease() {
 }
 
 onMounted(async () => {
-  unlistenLifecycle = await listen<LifecycleStatus>('lifecycle-status-changed', ({ payload }) => applyLifecycleStatus(payload))
-  applyLifecycleStatus(await invoke<LifecycleStatus>('get_lifecycle_status'))
-  await store.listenRecordingEvents()
+  try {
+    unlistenLifecycle = await listen<LifecycleStatus>('lifecycle-status-changed', ({ payload }) => applyLifecycleStatus(payload))
+    applyLifecycleStatus(await invoke<LifecycleStatus>('get_lifecycle_status'))
+    await store.loadSettings()
+    await store.listenRecordingEvents()
+  } catch (error) {
+    startupError.value = String(error)
+    return
+  }
+  ready.value = true
   await Promise.all([
     store.loadRooms(),
     store.loadTasks(),
-    store.loadSettings(),
   ])
   void store.checkForUpdate()
   // 启动时自动刷新未开启自动录制的直播间状态
@@ -112,6 +124,18 @@ onBeforeUnmount(() => {
 </script>
 
 <style>
+.startup-error {
+  margin: 12vh auto;
+  max-width: 560px;
+  padding: 24px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  color: var(--color-text);
+  background: var(--color-surface);
+  border-radius: 12px;
+}
+.startup-error p { margin-top: 12px; }
+
 :root {
   --color-bg: #f5f5f7;
   --color-surface: #ffffff;
