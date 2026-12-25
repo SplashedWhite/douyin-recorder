@@ -270,7 +270,7 @@ impl Recoveries {
         if !e.active
             || e.status.task_id != task
             || e.status.phase != "recording"
-            || *e.cancel.borrow() != None
+            || e.cancel.borrow().is_some()
         {
             return None;
         }

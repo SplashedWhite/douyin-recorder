@@ -24,6 +24,23 @@ impl Fixture {
         delay: Duration,
         configure: impl FnOnce(&mut AppSettings),
     ) -> Self {
+        Self::with_recorder(
+            segmented,
+            bodies,
+            delay,
+            configure,
+            Recorder::new(resolve_ffmpeg_path()),
+        )
+        .await
+    }
+
+    async fn with_recorder(
+        segmented: bool,
+        bodies: Vec<(u16, String)>,
+        delay: Duration,
+        configure: impl FnOnce(&mut AppSettings),
+        recorder: Recorder,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let input = segment_tests::fixture(dir.path(), if segmented { "65" } else { "1" })
             .to_string_lossy()
@@ -79,7 +96,7 @@ impl Fixture {
         configure(&mut settings);
         app.manage(AppState {
             db: Mutex::new(db),
-            recorder: Recorder::new(segment_tests::ffmpeg().to_string_lossy().into_owned()),
+            recorder,
             parser,
             auto_recorder: AutoRecorder::new(),
             recoveries: Default::default(),
@@ -107,7 +124,7 @@ impl Fixture {
         bad_input: bool,
     ) -> Result<RecordTask, StartRecordError> {
         let state = self.app.state::<AppState>();
-        let revision = if automatic {
+        let mut revision = if automatic {
             let db = state.db.lock().unwrap();
             let mut room = db.get_room(self.room).unwrap();
             auto_policy::set_enabled(&mut room, true, 6, Utc::now());
@@ -139,7 +156,7 @@ impl Fixture {
             self.room,
             &info,
             if automatic { "auto" } else { "manual" },
-            revision,
+            revision.as_mut(),
         )
         .await
     }
@@ -194,6 +211,158 @@ fn live() -> String {
 }
 fn offline() -> String {
     r#"{"data":{"message":"room has finished","prompts":"直播已结束"}}"#.into()
+}
+
+#[tokio::test]
+async fn auto_spawn_failure_pauses_monitoring_after_a_single_task() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing-ffmpeg.exe");
+    for segmented in [false, true] {
+        let f = Fixture::with_recorder(
+            segmented,
+            vec![(200, live())],
+            Duration::ZERO,
+            |_| {},
+            Recorder::new(missing.to_string_lossy().into_owned()),
+        )
+        .await;
+        let app = f.app.handle();
+        let state = app.state::<AppState>();
+        set_room_auto_record(app.clone(), f.app.state(), f.room, true)
+            .await
+            .unwrap();
+        let snapshot = next_due_auto_room(app).unwrap().unwrap();
+        check_auto_room(app, snapshot).await.unwrap();
+        f.idle().await;
+        assert!(next_due_auto_room(app).unwrap().is_none());
+        let db = state.db.lock().unwrap();
+        let room = db.get_room(f.room).unwrap();
+        assert!(!room.auto_record_enabled);
+        assert!(room.auto_record_error.unwrap().contains("ffmpeg"));
+        let tasks = db.get_all_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, "failed");
+        assert!(!db.has_running_tasks().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn unknown_room_status_preserves_live_state_and_retries() {
+    let f = Fixture::new(
+        false,
+        vec![(200, r#"{"data":{"data":[{"status":null}]}}"#.into())],
+        Duration::ZERO,
+    )
+    .await;
+    let app = f.app.handle();
+    let room = set_room_auto_record(app.clone(), f.app.state(), f.room, true)
+        .await
+        .unwrap();
+    check_auto_room(app, room).await.unwrap();
+    assert_eq!(f.requests.load(Ordering::SeqCst), 1);
+    let state = app.state::<AppState>();
+    let db = state.db.lock().unwrap();
+    let updated = db.get_room(f.room).unwrap();
+    assert!(updated.is_live);
+    assert!(updated.auto_record_enabled);
+    assert!(updated.auto_record_retry_at.is_some());
+    assert!(updated.auto_record_error.is_some());
+    assert!(db.get_all_tasks().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn segment_finalize_errors_release_room_preserve_files_and_allow_exit() {
+    for failure in ["manifest", "truncated", "directory", "conversion_claim"] {
+        let f = Fixture::new(true, vec![], Duration::ZERO).await;
+        let app = f.app.handle();
+        let state = app.state::<AppState>();
+        let directory = f.dir.path().join("recordings");
+        let output = segments::SegmentOutput::new(&directory, "test", 60);
+        let task_id = {
+            let db = state.db.lock().unwrap();
+            let task = db.add_task(f.room, "manual").unwrap();
+            db.set_segment_output(task, &output).unwrap();
+            db.update_task_status(task, "recording").unwrap();
+            let start = db.get_task(task).unwrap().start_time;
+            db.add_segment(task, 1, &output.path(1), &start).unwrap();
+            if failure != "directory" {
+                std::fs::create_dir_all(directory.join(".recording-meta")).unwrap();
+                std::fs::write(output.path(1), b"first").unwrap();
+                std::fs::write(output.path(2), b"second").unwrap();
+                db.close_segment(db.get_segments(task).unwrap()[0].id, "completed", &start)
+                    .unwrap();
+                if failure == "manifest" {
+                    // The final file was created after the last successful scan.
+                    std::fs::write(&output.manifest_path, b"broken csv\n").unwrap();
+                } else if failure == "truncated" {
+                    std::fs::write(
+                        &output.manifest_path,
+                        b"test_part001.flv,0,60\ntest_part002.flv,60,",
+                    )
+                    .unwrap();
+                } else {
+                    db.add_segment(task, 2, &output.path(2), &start).unwrap();
+                    std::fs::write(
+                        &output.manifest_path,
+                        b"test_part001.flv,0,60\ntest_part002.flv,60,65\n",
+                    )
+                    .unwrap();
+                    db.conn.execute_batch(
+                        "CREATE TRIGGER reject_second BEFORE UPDATE OF conversion_state ON record_segments
+                         WHEN NEW.segment_index = 2 AND NEW.conversion_state = 'queued'
+                         BEGIN SELECT RAISE(ABORT, 'second claim failed'); END;"
+                    ).unwrap();
+                }
+            }
+            task
+        };
+        let work = Arc::new(state.lifecycle.operation().unwrap());
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let monitor = matches!(failure, "manifest" | "directory").then(|| {
+            tokio::spawn(segment_runtime::monitor(
+                app.clone(),
+                task_id,
+                output.clone(),
+                rx,
+                work.clone(),
+            ))
+        });
+        let exit = RecordingExit {
+            manually_stopped: failure != "manifest",
+            status_success: true,
+            exit_code: Some(0),
+            forced_stop_reason: None,
+            wait_error: None,
+            stderr_tail: vec![],
+        };
+        recovery_runtime::recording_exit(app.clone(), task_id, f.room, exit, stop, monitor, work)
+            .await
+            .unwrap();
+        assert!(!state.recoveries.busy(f.room));
+        if failure == "manifest" {
+            assert_eq!(f.requests.load(Ordering::SeqCst), 1);
+        }
+        {
+            let db = state.db.lock().unwrap();
+            let task = db.get_task(task_id).unwrap();
+            assert!(!db.has_running_tasks_for_room(f.room).unwrap(), "{failure}");
+            assert!(task.end_time.is_some());
+            assert!(task.segments.iter().all(|s| s.status != "recording"));
+            if failure == "directory" {
+                assert_eq!(task.status, "failed");
+                assert_eq!(task.segments[0].status, "failed");
+            } else {
+                assert_eq!(task.status, "interrupted");
+                assert_eq!(task.file_size, Some(11));
+                assert_eq!(task.segments[0].status, "completed");
+                assert_eq!(task.segments[1].status, "interrupted");
+                assert_eq!(std::fs::read(output.path(1)).unwrap(), b"first");
+                assert_eq!(std::fs::read(output.path(2)).unwrap(), b"second");
+            }
+        }
+        assert!(state.lifecycle.begin_exit());
+        desktop::finish_pending_work(app).await.unwrap();
+    }
 }
 
 #[tokio::test]

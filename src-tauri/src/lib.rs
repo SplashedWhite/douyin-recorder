@@ -53,7 +53,7 @@ use tokio::sync::Mutex as AsyncMutex;
 fn resolve_ffmpeg_path() -> String {
     #[cfg(all(test, windows))]
     {
-        return segment_tests::ffmpeg().to_string_lossy().into_owned();
+        segment_tests::ffmpeg().to_string_lossy().into_owned()
     }
     #[cfg(not(all(test, windows)))]
     {
@@ -406,7 +406,7 @@ async fn finalize_recording_exit(
         let updated = db.get_task(task_id).map_err(|e| e.to_string())?;
         (task.file_path, size, task.trigger, updated)
     };
-    let segmented = finalizing_task.segment_output.is_some();
+    let segment_output = finalizing_task.segment_output.clone();
     emit_recording_event(&app, finalizing_task, None, "finalizing", None);
     let mut rate_limited = false;
     let (verification, verification_message) =
@@ -477,14 +477,7 @@ async fn finalize_recording_exit(
             logger.live_verification(task_id, room_id, None, false, None);
         }
     }
-    let status = classify_recording(original_size, &exit, verification);
-    recording_log::event(
-        "INFO",
-        "recording_classified",
-        Some(task_id),
-        Some(room_id),
-        json!({"status": status, "file_size": original_size, "message": verification_message}),
-    );
+    let mut status = classify_recording(original_size, &exit, verification);
     let mut final_path = original_path.clone();
     let mut final_size = original_size;
     let mut message = match status {
@@ -499,14 +492,34 @@ async fn finalize_recording_exit(
         }
         _ => verification_message,
     };
-    if segmented {
-        segment_runtime::finish_segments(&app, task_id, status, work).await?;
-        final_size = state
-            .db
-            .lock()
-            .map_err(|e| e.to_string())?
-            .segment_total_size(task_id)
-            .map_err(|e| e.to_string())?;
+    if let Some(output) = segment_output {
+        let result = segment_runtime::finish_segments(&app, task_id, status, work).await;
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        if let Err(error) = result {
+            // FFmpeg has stopped. Discover any last files without trusting the CSV.
+            // Even if the drive is gone, close known rows and leave existing files alone.
+            let scan_error = db.observe_segments(task_id, &output, &[]).err();
+            recording_log::event(
+                "ERROR",
+                "segment_finalize_failed",
+                Some(task_id),
+                Some(room_id),
+                json!({"error": error, "scan_error": scan_error.map(|e| e.to_string())}),
+            );
+            db.interrupt_open_segments(task_id)
+                .map_err(|e| format!("分段收尾失败: {error}，保存中断状态失败: {e}"))?;
+            final_size = db.segment_total_size(task_id).map_err(|e| e.to_string())?;
+            status = if final_size > 0 {
+                "interrupted"
+            } else {
+                "failed"
+            };
+            message = Some(format!(
+                "分段收尾失败，已保留现有文件，请检查录制目录: {error}"
+            ));
+        } else {
+            final_size = db.segment_total_size(task_id).map_err(|e| e.to_string())?;
+        }
     } else if status == "completed"
         && state.settings().auto_convert_mp4
         && final_path
@@ -528,6 +541,13 @@ async fn finalize_recording_exit(
             }
         }
     }
+    recording_log::event(
+        "INFO",
+        "recording_classified",
+        Some(task_id),
+        Some(room_id),
+        json!({"status": status, "file_size": final_size, "message": message}),
+    );
     // Completion and the next monitoring decision are committed together. Commands
     // and ticks use this same lock, so they cannot publish an obsolete room snapshot.
     let db = state.db.lock().map_err(|e| e.to_string())?;
@@ -615,11 +635,10 @@ async fn start_record_from_info(
     room_id: i64,
     info: &LiveInfo,
     trigger: &str,
-    expected_revision: Option<i64>,
+    auto_revision: Option<&mut i64>,
 ) -> Result<RecordTask, StartRecordError> {
     let result =
-        start_record_from_info_inner(app, state, room_id, info, trigger, expected_revision, None)
-            .await;
+        start_record_from_info_inner(app, state, room_id, info, trigger, auto_revision, None).await;
     if let Err(error) = &result {
         recording_log::event(
             if matches!(
@@ -645,7 +664,7 @@ async fn start_record_from_info_inner(
     room_id: i64,
     info: &LiveInfo,
     trigger: &str,
-    expected_revision: Option<i64>,
+    auto_revision: Option<&mut i64>,
     recovery: Option<(&recovery::Ticket, i64)>,
 ) -> Result<RecordTask, StartRecordError> {
     let _start_guard = state.start_lock.lock().await;
@@ -681,8 +700,9 @@ async fn start_record_from_info_inner(
     let mut room = db.get_room(room_id).map_err(fatal)?;
     if recovery.is_none()
         && trigger == "auto"
-        && !expected_revision
-            .is_some_and(|revision| auto_policy::accepts_check(&room, revision, false, Utc::now()))
+        && !auto_revision
+            .as_deref()
+            .is_some_and(|&revision| auto_policy::accepts_check(&room, revision, false, Utc::now()))
     {
         return Err(StartRecordError::Superseded);
     }
@@ -752,7 +772,7 @@ async fn start_record_from_info_inner(
         db.set_segment_output(task_id, output).map_err(fatal)?;
     }
     let exit_app = app.clone();
-    let start_result = (|| -> Result<(RecordTask, LiveRoom), String> {
+    let start_result = (|| -> Result<RecordTask, String> {
         if let Some(output) = &segment_output {
             let manifest = std::path::Path::new(&output.manifest_path);
             std::fs::create_dir_all(manifest.parent().ok_or("分段清单目录无效")?)
@@ -778,7 +798,12 @@ async fn start_record_from_info_inner(
         // recovery must never mistake a metadata error for a failed launch.
         room.auto_record_error = None;
         room.auto_record_retry_at = None;
-        let published_room = db.save_room_automation(&room).map_err(|e| e.to_string())?;
+        room = db.save_room_automation(&room).map_err(|e| e.to_string())?;
+        // A failed spawn must accept this check's own write, but still reject
+        // any newer user decision made after we release the database lock.
+        if let Some(revision) = auto_revision {
+            *revision = room.auto_record_revision;
+        }
         let published_task = db.get_task(task_id).map_err(|e| e.to_string())?;
         let (monitor_stop, monitor_rx) = tokio::sync::watch::channel(false);
         let work = Arc::new(state.lifecycle.operation()?);
@@ -825,7 +850,7 @@ async fn start_record_from_info_inner(
                 abort.abort();
             }
         }
-        result.map(|()| (published_task, published_room))
+        result.map(|()| published_task)
     })();
     if let Err(error) = start_result {
         recording_log::event(
@@ -863,7 +888,7 @@ async fn start_record_from_info_inner(
         );
         return Err(StartRecordError::Fatal(error));
     }
-    let (task, room) = start_result.map_err(StartRecordError::Fatal)?;
+    let task = start_result.map_err(StartRecordError::Fatal)?;
     recording_log::event(
         "INFO",
         "recording_started",
@@ -952,7 +977,7 @@ fn handle_check_error(
     Ok(())
 }
 
-async fn check_auto_room(app: &AppHandle, snapshot: LiveRoom) -> Result<(), String> {
+async fn check_auto_room(app: &AppHandle, mut snapshot: LiveRoom) -> Result<(), String> {
     let state = app.state::<AppState>();
     let Ok(_operation) = state.lifecycle.operation() else {
         return Ok(());
@@ -1015,7 +1040,7 @@ async fn check_auto_room(app: &AppHandle, snapshot: LiveRoom) -> Result<(), Stri
         snapshot.id,
         &info,
         "auto",
-        Some(snapshot.auto_record_revision),
+        Some(&mut snapshot.auto_record_revision),
     )
     .await
     {

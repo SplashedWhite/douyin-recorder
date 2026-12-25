@@ -28,6 +28,9 @@ pub async fn monitor(
             entries.extend(reader.read(&output)?);
             let state = app.state::<crate::AppState>();
             let db = state.db.lock().map_err(|e| e.to_string())?;
+            // A queued row is a promise to start a worker. Roll back the entire
+            // batch if any later observation or claim fails before dispatch.
+            let transaction = db.conn.unchecked_transaction().map_err(|e| e.to_string())?;
             db.observe_segments(task_id, &output, &entries)
                 .map_err(|e| e.to_string())?;
             let mut ids = vec![];
@@ -45,6 +48,7 @@ pub async fn monitor(
             }
             let task = db.get_task(task_id).map_err(|e| e.to_string())?;
             let snapshot = serde_json::to_string(&task).map_err(|e| e.to_string())?;
+            transaction.commit().map_err(|e| e.to_string())?;
             if snapshot != last_snapshot {
                 let _ = app.emit("recording-segments-changed", task);
                 last_snapshot = snapshot;
@@ -86,21 +90,32 @@ pub async fn finish_segments(
         let task = db.get_task(task_id).map_err(|e| e.to_string())?;
         let output = task.segment_output.as_ref().ok_or("找不到分段设置")?;
         let entries = ManifestReader::read_all(output)?;
+        let auto_convert = state.settings().auto_convert_mp4;
+        let transaction = db.conn.unchecked_transaction().map_err(|e| e.to_string())?;
         db.observe_segments(task_id, output, &entries)
             .map_err(|e| e.to_string())?;
         let mut ids = vec![];
         for segment in db.get_segments(task_id).map_err(|e| e.to_string())? {
             if segment.status == "recording" {
-                let end = entries
+                let entry = entries
                     .iter()
-                    .find(|entry| entry.index == segment.segment_index)
+                    .find(|entry| entry.index == segment.segment_index);
+                // The incremental reader correctly ignores a partial last line
+                // while recording. After exit it cannot certify a completed file.
+                if status == "completed" && entry.is_none() {
+                    return Err(format!(
+                        "分段清单缺少第 {} 段的完整记录",
+                        segment.segment_index
+                    ));
+                }
+                let end = entry
                     .map(|entry| crate::segments::segment_time(&task.start_time, entry.end))
                     .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string());
                 db.close_segment(segment.id, status, &end)
                     .map_err(|e| e.to_string())?;
             }
             let updated = db.get_segment(segment.id).map_err(|e| e.to_string())?;
-            if state.settings().auto_convert_mp4
+            if auto_convert
                 && updated.status == "completed"
                 && updated.conversion_state == "idle"
                 && db
@@ -110,9 +125,11 @@ pub async fn finish_segments(
                 ids.push(segment.id);
             }
         }
+        let snapshot = db.get_task(task_id).map_err(|e| e.to_string())?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        let _ = app.emit("recording-segments-changed", snapshot);
         ids
     };
-    emit_segments(app, task_id)?;
     for id in ids {
         // Individual conversion failures remain visible on the segment and do not stop recording.
         if let Some(work) = &work {

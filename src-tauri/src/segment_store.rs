@@ -70,7 +70,9 @@ impl Database {
 
     pub fn close_segment(&self, id: i64, status: &str, end_time: &str) -> Result<()> {
         let segment = self.get_segment(id)?;
-        let size = crate::file_size(Some(&segment.file_path));
+        let size = std::fs::metadata(&segment.file_path)
+            .map(|meta| meta.len() as i64)
+            .unwrap_or(segment.file_size);
         self.conn.execute("UPDATE record_segments SET status = ?2, end_time = ?3, file_size = ?4 WHERE id = ?1 AND status = 'recording'", params![id, if size == 0 { "failed" } else { status }, end_time, size])?;
         Ok(())
     }
@@ -177,6 +179,16 @@ impl Database {
         Ok(self.conn.execute("UPDATE record_segments SET deleted = 1 WHERE id = ?1 AND status != 'recording' AND conversion_state NOT IN ('queued', 'converting')", [id])? == 1)
     }
 
+    pub(crate) fn interrupt_open_segments(&self, task_id: i64) -> Result<()> {
+        let end = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        for segment in self.get_segments(task_id)? {
+            if segment.status == "recording" {
+                self.close_segment(segment.id, "interrupted", &end)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn recover_segments(&self) -> Result<()> {
         let mut statement = self.conn.prepare("SELECT task_id FROM segment_outputs")?;
         let tasks = statement
@@ -196,15 +208,7 @@ impl Database {
             {
                 self.observe_segments(task_id, output, &entries)?;
             }
-            for segment in self.get_segments(task_id)? {
-                if segment.status == "recording" {
-                    self.close_segment(
-                        segment.id,
-                        "interrupted",
-                        &chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                    )?;
-                }
-            }
+            self.interrupt_open_segments(task_id)?;
         }
         self.conn.execute("UPDATE record_segments SET conversion_state = 'failed', conversion_error = '上次转换未正常完成，已保留文件，可重试转换' WHERE conversion_state IN ('queued', 'converting')", [])?;
         Ok(())

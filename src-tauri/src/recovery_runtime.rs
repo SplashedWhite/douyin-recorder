@@ -50,6 +50,10 @@ pub fn recording_exit(
             }
             let db = state.db.lock().map_err(|e| e.to_string())?;
             let task = db.get_task(task_id).map_err(|e| e.to_string())?;
+            // Do not reserve a recovery worker until the DB can publish the exit.
+            db.mark_task_finalizing(task_id, file_size(task.file_path.as_deref()))
+                .map_err(|e| e.to_string())?;
+            let finalizing = db.get_task(task_id).map_err(|e| e.to_string())?;
             let settings = state.settings();
             if !settings.recording_recovery_enabled && state.recoveries.busy(room_id) {
                 if let Some(status) = state.recoveries.detach_recording(room_id, task_id) {
@@ -73,30 +77,31 @@ pub fn recording_exit(
                 None
             };
             let suppressed = state.recoveries.suppressed(task_id);
-            db.mark_task_finalizing(task_id, file_size(task.file_path.as_deref()))
-                .map_err(|e| e.to_string())?;
-            emit_recording_event(
-                &app,
-                db.get_task(task_id).map_err(|e| e.to_string())?,
-                None,
-                "finalizing",
-                None,
-            );
+            emit_recording_event(&app, finalizing, None, "finalizing", None);
             if ticket.is_some() {
                 publish(&app, state.recoveries.status(room_id).unwrap(), "started");
             }
             (ticket, suppressed)
         };
         let _ = monitor_stop.send(true);
-        let monitor_result = if let Some(monitor) = monitor {
-            monitor
+        if let Some(monitor) = monitor {
+            if let Err(error) = monitor
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|result| result)
-        } else {
-            Ok(())
-        };
-        let result = if let Some(ticket) = ticket {
+            {
+                // The final scan below is authoritative. A stale monitor error
+                // must not veto exit once the task has been safely finalized.
+                recording_log::event(
+                    "WARN",
+                    "segment_monitor_failed",
+                    Some(task_id),
+                    Some(room_id),
+                    json!({"error": error}),
+                );
+            }
+        }
+        if let Some(ticket) = ticket {
             let cleanup_ticket = ticket.clone();
             let result = recover(&app, task_id, exit, ticket, work).await;
             if let Err(error) = &result {
@@ -131,9 +136,7 @@ pub fn recording_exit(
                 Some(work),
             )
             .await
-        };
-        result?;
-        monitor_result
+        }
     })
 }
 

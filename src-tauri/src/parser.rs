@@ -616,7 +616,18 @@ fn parse_room_response_with_conclusion(
         .next()
         .ok_or_else(|| ParseError::new("API 返回的房间数据为空，直播间可能不存在"))?;
 
-    let is_live = room.status == Some(2);
+    // Unknown states must follow the existing check/recovery error path. Treating
+    // them as offline would finish the recording and stop recovery prematurely.
+    let is_live = match room.status {
+        Some(2) => true,
+        Some(4) => false,
+        Some(status) => {
+            return Err(ParseError::new(format!(
+                "无法确认直播状态：未知的房间状态 {status}"
+            )))
+        }
+        None => return Err(ParseError::new("无法确认直播状态：接口未返回房间状态")),
+    };
     let anchor_name = room
         .owner
         .as_ref()
@@ -837,6 +848,12 @@ mod tests {
                 200,
                 r#"{"data":{"data":[{"status":4}]}}"#,
                 ProbeDecision::Offline,
+            ),
+            (200, r#"{"data":{"data":[{}]}}"#, ProbeDecision::Retry),
+            (
+                200,
+                r#"{"data":{"data":[{"status":99}]}}"#,
+                ProbeDecision::Retry,
             ),
             (
                 200,
@@ -1398,6 +1415,10 @@ mod tests {
             json!({"data": {}}),
             json!({"data": {"data": []}}),
             json!({"data": {"data": null}}),
+            json!({"data": {"data": [{}]}}),
+            json!({"data": {"data": [{"status": null}]}}),
+            json!({"data": {"data": [{"status": 0}]}}),
+            json!({"data": {"data": [{"status": 99}]}}),
             json!({"data": {"data": [{"status": "invalid"}]}}),
             json!({"data": {"message": "need login", "prompts": "请先登录"}}),
             json!({"data": {"message": "too many requests", "prompts": "请求过于频繁"}}),
