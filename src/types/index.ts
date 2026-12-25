@@ -52,7 +52,6 @@ export interface RecordSegment {
 export interface AppSettings {
   close_behavior: 'exit' | 'tray'
   proxy: string
-  cookie: string
   quality: string
   recordings_dir: string
   organize_recordings_by_anchor: boolean

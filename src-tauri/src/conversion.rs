@@ -30,10 +30,13 @@ pub fn remux_file(ffmpeg: &str, file_path: &str) -> Result<(String, i64), String
     if destination.exists() {
         return Err("同名 MP4 已存在，已保留 FLV，请先处理同名文件再重试".into());
     }
+    let directory = source.parent().ok_or("文件目录无效")?;
+    let source_size = source.metadata().map_err(|e| e.to_string())?.len();
+    crate::recording_health::require_space(directory, source_size)?;
     let temporary = tempfile::Builder::new()
         .prefix(".douyin-remux-")
         .suffix(".mp4")
-        .tempfile_in(source.parent().ok_or("文件目录无效")?)
+        .tempfile_in(directory)
         .map_err(|e| e.to_string())?;
     let mut command = std::process::Command::new(ffmpeg);
     command

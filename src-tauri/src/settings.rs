@@ -35,7 +35,6 @@ pub enum CloseBehavior {
 #[serde(default)]
 pub struct AppSettings {
     pub proxy: String,
-    pub cookie: String,
     #[serde(deserialize_with = "deserialize_quality")]
     pub quality: String,
     pub recordings_dir: String,
@@ -82,7 +81,6 @@ impl Default for AppSettings {
 
         AppSettings {
             proxy: String::new(),
-            cookie: String::new(),
             quality: DEFAULT_QUALITY.to_string(),
             recordings_dir: default_recordings,
             organize_recordings_by_anchor: false,
@@ -497,6 +495,28 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+    }
+
+    #[test]
+    fn legacy_cookie_is_ignored_and_dropped_on_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let legacy = r#"{"cookie":"sessionid=legacy","quality":"HD1","recordings_dir":"videos","auto_convert_mp4":true}"#;
+        std::fs::write(&path, legacy).unwrap();
+
+        let settings = load_settings_from(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        assert!(serde_json::to_value(&settings)
+            .unwrap()
+            .get("cookie")
+            .is_none());
+        save_settings_at(&settings, &path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved.get("cookie").is_none());
+        assert_eq!(saved["quality"], "HD1");
+        assert_eq!(saved["recordings_dir"], "videos");
+        assert_eq!(saved["auto_convert_mp4"], true);
     }
 
     #[test]

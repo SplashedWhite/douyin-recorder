@@ -81,6 +81,16 @@ async function settingsFixture(overrides = {}, logOverrides = {}, autostartCapab
   return { state, html, store, saved, opened, errors, commands, successes, visibility }
 }
 
+test('the settings panel drops the legacy browser cookie on save', async () => {
+  const { state, html, saved } = await settingsFixture({ cookie: 'sessionid=legacy', proxy: 'http://localhost:8080' })
+  assert.doesNotMatch(html, /浏览器 Cookie|>Cookie</i)
+  assert.ok(!Object.hasOwn(state.form, 'cookie'))
+  await state.onSave()
+  assert.equal(saved.length, 1)
+  assert.ok(!Object.hasOwn(saved[0], 'cookie'))
+  assert.equal(saved[0].proxy, 'http://localhost:8080')
+})
+
 test('autostart save failure stays open without success feedback and can be retried', async () => {
   const { state, store, saved, errors, successes, visibility } =
     await settingsFixture({ launch_on_startup: false })

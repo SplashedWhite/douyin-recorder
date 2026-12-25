@@ -348,7 +348,7 @@ impl Recoveries {
             .is_some_and(|e| e.active && e.tasks.contains(&task))
     }
 
-    pub fn detach_recording(&self, room: i64, task: i64) -> Option<RecoveryStatus> {
+    pub fn detach_recording(&self, room: i64, task: i64, reason: &str) -> Option<RecoveryStatus> {
         let mut inner = self.0.lock().unwrap();
         let entry = inner.rooms.get_mut(&room)?;
         if !entry.active || entry.status.phase != "recording" || entry.status.task_id != task {
@@ -356,7 +356,7 @@ impl Recoveries {
         }
         entry.active = false;
         entry.status.phase = "cancelled".into();
-        entry.status.last_error = Some("软件断流恢复已关闭，按原录制结束规则收尾".into());
+        entry.status.last_error = Some(reason.into());
         entry.status.revision += 1;
         Some(entry.status.clone())
     }
@@ -480,8 +480,8 @@ mod tests {
         assert!(r
             .cancel(1, Some(ticket.id), CancelReason::Settings, true)
             .is_none());
-        assert!(r.detach_recording(1, 10).is_none());
-        r.detach_recording(1, 11).unwrap();
+        assert!(r.detach_recording(1, 10, "disabled").is_none());
+        r.detach_recording(1, 11, "disabled").unwrap();
         assert!(!r.busy(1));
         assert_eq!(r.suppressed(11), None);
     }

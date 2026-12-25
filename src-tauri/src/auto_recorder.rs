@@ -41,15 +41,19 @@ impl AutoRecorder {
         }
     }
 
-    pub fn is_due(&self, room_id: i64) -> bool {
+    // Rooms not yet polled since startup sort before rooms with a previous check.
+    pub fn next_check(&self, room_id: i64) -> Option<Instant> {
         self.checks
             .lock()
-            .map(|checks| {
-                checks
-                    .get(&room_id)
-                    .is_none_or(|state| state.next_check <= Instant::now())
-            })
-            .unwrap_or(false)
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&room_id)
+            .map(|state| state.next_check)
+    }
+
+    #[cfg(test)]
+    pub fn is_due(&self, room_id: i64) -> bool {
+        self.next_check(room_id)
+            .is_none_or(|due| due <= Instant::now())
     }
 
     pub fn mark_success(&self, room_id: i64, interval_secs: u64) {

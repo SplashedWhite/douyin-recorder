@@ -301,9 +301,11 @@ mod tests {
         assert!(db.claim_segment_conversion(segments[1].id).unwrap());
         assert!(db.has_running_tasks().unwrap());
         assert!(db.has_running_tasks_for_room(room).unwrap());
+        assert!(db.running_room_ids().unwrap().contains(&room));
         db.finish_segment_conversion(segments[1].id, &Err("模拟失败".into()))
             .unwrap();
         assert!(!db.has_running_tasks().unwrap());
+        assert!(db.running_room_ids().unwrap().is_empty());
     }
 
     #[test]

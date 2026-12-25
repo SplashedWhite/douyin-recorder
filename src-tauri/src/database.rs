@@ -438,6 +438,18 @@ impl Database {
         Ok(count)
     }
 
+    /// One snapshot for the scheduler, including conversions that outlive capture.
+    pub fn running_room_ids(&self) -> Result<std::collections::HashSet<i64>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT room_id FROM record_tasks WHERE status IN ('recording', 'finalizing')
+             UNION
+             SELECT t.room_id FROM record_segments s JOIN record_tasks t ON t.id = s.task_id
+             WHERE s.conversion_state IN ('queued', 'converting')",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        rows.collect()
+    }
+
     pub fn has_running_tasks_for_room(&self, room_id: i64) -> Result<bool> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM record_tasks WHERE room_id = ?1 AND (status IN ('recording', 'finalizing') OR id IN (SELECT task_id FROM record_segments WHERE conversion_state IN ('queued', 'converting')))",
@@ -975,6 +987,7 @@ mod tests {
             .is_err());
         assert_eq!(db.get_task(task).unwrap().status, "finalizing");
         assert!(db.has_running_tasks_for_room(id).unwrap());
+        assert!(db.running_room_ids().unwrap().contains(&id));
         room.id = id;
         room.auto_record_enabled = true;
         room.auto_record_retry_at = Some("2099-01-01T00:00:00Z".into());
@@ -986,5 +999,6 @@ mod tests {
         assert_eq!(saved_task.file_size, Some(123));
         assert_eq!(saved_room.auto_record_retry_at, room.auto_record_retry_at);
         assert!(!db.has_running_tasks_for_room(id).unwrap());
+        assert!(!db.running_room_ids().unwrap().contains(&id));
     }
 }

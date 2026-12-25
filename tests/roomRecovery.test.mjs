@@ -13,7 +13,7 @@ function evaluate(source, dependencies) {
   return exports
 }
 
-async function fixture(recording) {
+async function fixture(recording, recordingWarnings = {}) {
   const source = readFileSync(new URL('../src/components/RoomList.vue', import.meta.url), 'utf8')
   const { descriptor } = parse(source)
   const script = compileScript(descriptor, { id: 'room-test' })
@@ -24,7 +24,7 @@ async function fixture(recording) {
   const store = vue.reactive({
     rooms: [room], tasks: [{ id: 10, room_id: 1, status: 'finalizing' }, ...(recording ? [{ id: 11, room_id: 1, status: 'recording' }] : [])],
     recoveries: { 1: { recovery_id: 5, task_id: recording ? 11 : 10, phase: recording ? 'recording' : 'confirming', revision: 2 } },
-    settings: {}, loading: false, isRefreshingAll: false,
+    recordingWarnings, settings: {}, loading: false, isRefreshingAll: false,
     async cancelRecovery(id) { cancelled.push(id) },
     async stopRecord(id) { stopped.push(id); return { status: 'completed' } },
   })
@@ -48,6 +48,14 @@ async function fixture(recording) {
   }
   return { html: (await renderToString(app)).replace(/<!--[\s\S]*?-->/g, ''), state, stopped, cancelled, room }
 }
+
+test('only the current recording shows its health warning', async () => {
+  const warnings = { 10: '旧任务已停止', 11: '录制进度已停滞' }
+  const { html } = await fixture(true, warnings)
+  assert.match(html, /录制进度已停滞/)
+  assert.doesNotMatch(html, /旧任务已停止/)
+  assert.doesNotMatch((await fixture(false, warnings)).html, /录制进度已停滞|旧任务已停止/)
+})
 
 test('pending recovery has a stop-recovery action with a monitoring reminder', async () => {
   const { html, state, cancelled } = await fixture(false)

@@ -55,12 +55,19 @@ pub fn recording_exit(
                 .map_err(|e| e.to_string())?;
             let finalizing = db.get_task(task_id).map_err(|e| e.to_string())?;
             let settings = state.settings();
-            if !settings.recording_recovery_enabled && state.recoveries.busy(room_id) {
-                if let Some(status) = state.recoveries.detach_recording(room_id, task_id) {
+            let low_disk = exit.protection == Some(ProtectionStop::LowDisk);
+            if !settings.recording_recovery_enabled || low_disk {
+                let reason = if low_disk {
+                    "磁盘空间不足，已停止断流恢复"
+                } else {
+                    "软件断流恢复已关闭，按原录制结束规则收尾"
+                };
+                if let Some(status) = state.recoveries.detach_recording(room_id, task_id, reason) {
                     publish(&app, status, "ended");
                 }
             }
             let ticket = if !exit.manually_stopped
+                && !low_disk
                 && !state.lifecycle.is_exiting()
                 && settings.recording_recovery_enabled
             {
@@ -157,6 +164,7 @@ async fn recover(
         )
     };
     let mut finalized = false;
+    let mut low_disk = false;
     let mut verification = LiveVerification::Failed;
     let mut limited = false;
     let mut error = Some("已到最长恢复时间".to_string());
@@ -243,6 +251,12 @@ async fn recover(
                     {
                         Ok(_) => return Ok(()),
                         Err(StartRecordError::Superseded | StartRecordError::AlreadyRunning) => {
+                            break;
+                        }
+                        Err(StartRecordError::LowDisk(message)) => {
+                            low_disk = true;
+                            error = Some(message);
+                            phase = "failed";
                             break;
                         }
                         Err(StartRecordError::Fatal(message)) => {
@@ -332,15 +346,19 @@ async fn recover(
             if cancel == Some(CancelReason::Stop) {
                 policy_exit.manually_stopped = true;
             }
-            let (reason, message) = apply_post_recording_auto_policy(
-                &state,
-                &mut room,
-                &trigger,
-                &task.status,
-                &policy_exit,
-                Some(verification),
-                limited,
-            );
+            let (reason, message) = if low_disk && cancel.is_none() {
+                pause_for_low_disk(&state, &mut room)
+            } else {
+                apply_post_recording_auto_policy(
+                    &state,
+                    &mut room,
+                    &trigger,
+                    &task.status,
+                    &policy_exit,
+                    Some(verification),
+                    limited,
+                )
+            };
             let room = db.save_room_automation(&room).map_err(|e| e.to_string())?;
             emit_auto_recording_event(app, room, reason, message);
         }

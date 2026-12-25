@@ -23,17 +23,23 @@ interface RoomRefreshResult {
   failed: number
 }
 
+interface RecordingHealthChanged {
+  room_id: number
+  task_id: number
+  message: string | null
+}
+
 export const useRecorderStore = defineStore('recorder', () => {
   const rooms = ref<LiveRoom[]>([])
   const tasks = ref<RecordTask[]>([])
   const recoveries = ref<Record<number, RecordingRecovery>>({})
+  const recordingWarnings = ref<Record<number, string>>({})
   const loading = ref(false)
   const isRefreshingAll = ref(false)
   const availableUpdate = ref<UpdateInfo | null>(null)
   const settings = ref<AppSettings>({
     close_behavior: 'exit',
     proxy: '',
-    cookie: '',
     quality: DEFAULT_QUALITY,
     recordings_dir: '',
     organize_recordings_by_anchor: false,
@@ -62,12 +68,14 @@ export const useRecorderStore = defineStore('recorder', () => {
     api_log_backup_count: 4,
   })
   let unlistenRecordingStatus: UnlistenFn | null = null
+  let unlistenHealth: UnlistenFn | null = null
   let unlistenSegments: UnlistenFn | null = null
   let unlistenRecovery: UnlistenFn | null = null
   let unlistenAutoRecordingStatus: UnlistenFn | null = null
   let refreshAllPromise: Promise<RoomRefreshResult> | null = null
 
   function upsertTask(task: RecordTask) {
+    if (task.status !== 'recording') delete recordingWarnings.value[task.id]
     const index = tasks.value.findIndex(item => item.id === task.id)
     if (index === -1) {
       tasks.value.unshift(task)
@@ -87,6 +95,19 @@ export const useRecorderStore = defineStore('recorder', () => {
   }
 
   async function listenRecordingEvents() {
+    if (!unlistenHealth) {
+      unlistenHealth = await listen<RecordingHealthChanged>('recording-health-changed', ({ payload }) => {
+        const { task_id, room_id, message } = payload
+        if (!message) {
+          delete recordingWarnings.value[task_id]
+          return
+        }
+        if (!tasks.value.some(task => task.id === task_id && task.status === 'recording')) return
+        recordingWarnings.value[task_id] = message
+        const room = rooms.value.find(item => item.id === room_id)
+        ElMessage.warning([room?.anchor_name || room?.room_id, message].filter(Boolean).join(' · '))
+      })
+    }
     if (!unlistenRecovery) {
       unlistenRecovery = await listen<RecordingRecovery>('recording-recovery-changed', ({ payload }) => {
         const previous = recoveries.value[payload.room_id]
@@ -140,6 +161,8 @@ export const useRecorderStore = defineStore('recorder', () => {
   }
 
   function stopListeningRecordingEvents() {
+    unlistenHealth?.()
+    unlistenHealth = null
     unlistenRecovery?.()
     unlistenRecovery = null
     unlistenSegments?.()
@@ -374,7 +397,7 @@ export const useRecorderStore = defineStore('recorder', () => {
   }
 
   return {
-    rooms, tasks, recoveries, cancelRecovery, loading, isRefreshingAll, settings, availableUpdate,
+    rooms, tasks, recoveries, recordingWarnings, cancelRecovery, loading, isRefreshingAll, settings, availableUpdate,
     listenRecordingEvents, stopListeningRecordingEvents,
     loadRooms, addRoom, refreshRoom, refreshAllRooms, setRoomAutoRecord, setRoomAutoSchedule, setRoomAutoConfig,
     deleteRoom, getRoomTaskCount,

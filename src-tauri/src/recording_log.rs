@@ -248,7 +248,9 @@ impl RecordingLogger {
     }
 
     pub fn process_exit(&self, task_id: i64, exit: &crate::recorder::RecordingExit) {
-        let reason = if exit.forced_stop_reason.is_some() {
+        let reason = if exit.protection.is_some() {
+            "protective_stop"
+        } else if exit.forced_stop_reason.is_some() {
             "manual_stop_forced"
         } else if exit.manually_stopped && exit.stopped_cleanly() {
             "manual_stop"
@@ -260,7 +262,7 @@ impl RecordingLogger {
             "stream_exit"
         };
         self.write(if exit.stopped_cleanly() { "INFO" } else { "WARN" }, "recording_process_exit", Some(task_id), None, json!({
-            "reason": reason, "success": exit.status_success, "exit_code": exit.exit_code,
+            "reason": reason, "protection": exit.protection, "success": exit.status_success, "exit_code": exit.exit_code,
             "manually_stopped": exit.manually_stopped, "forced_stop_reason": exit.forced_stop_reason,
             "wait_error": exit.wait_error, "stderr_tail": exit.stderr_tail,
         }));
@@ -967,6 +969,7 @@ mod tests {
             manually_stopped: false,
             status_success: true,
             exit_code: Some(0),
+            protection: None,
             forced_stop_reason: None,
             wait_error: None,
             stderr_tail: vec![],
@@ -1018,6 +1021,7 @@ mod tests {
             manually_stopped: false,
             status_success: false,
             exit_code: Some(1),
+            protection: None,
             forced_stop_reason: None,
             wait_error: None,
             stderr_tail: vec![],

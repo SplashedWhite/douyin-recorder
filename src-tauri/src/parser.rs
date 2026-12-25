@@ -4,13 +4,14 @@ use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::recording_log::RecordingLogger;
 use crate::settings::{normalize_quality, AppSettings};
 
 const DOUYIN_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const SESSION_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+pub const AUTO_CHECK_CONCURRENCY: usize = 2;
 const DOUYIN_SESSION_REJECTED_STATUS: u16 = 444;
 const SESSION_URL: &str = "https://live.douyin.com";
 const ROOM_API_URL: &str = "https://live.douyin.com/webcast/room/web/enter/";
@@ -156,7 +157,10 @@ struct ClientSession {
 }
 
 pub struct DouyinParser {
-    session: Mutex<Option<ClientSession>>,
+    session: Mutex<Option<Arc<ClientSession>>>,
+    auto_slots: Semaphore,
+    manual_slots: Semaphore,
+    verification_slots: Semaphore,
     logger: Option<Arc<RecordingLogger>>,
     #[cfg(test)]
     pub test_endpoints: Option<(String, String)>,
@@ -166,6 +170,9 @@ impl DouyinParser {
     pub fn new() -> Self {
         Self {
             session: Mutex::new(None),
+            auto_slots: Semaphore::new(AUTO_CHECK_CONCURRENCY),
+            manual_slots: Semaphore::new(2),
+            verification_slots: Semaphore::new(2),
             logger: crate::recording_log::logger(),
             #[cfg(test)]
             test_endpoints: None,
@@ -236,26 +243,15 @@ impl DouyinParser {
         mut ticket: Option<&mut crate::recovery::Ticket>,
     ) -> Result<LiveInfo, ParseError> {
         let room_id = extract_room_id(url)?;
-        let queued_trace = ApiTrace::new();
-        let mut session = match bounded(ticket.as_deref_mut(), async {
-            Ok(self.session.lock().await)
-        })
-        .await
-        {
-            Ok(session) => session,
-            Err(error) => {
-                if let Some(logger) = &self.logger {
-                    let mut trace = queued_trace;
-                    trace.stage = "session_queue";
-                    logger.write_api(recovery_context(
-                        trace.record(&room_id, source, 1, &Err(error.clone())),
-                        ticket.as_deref(),
-                    ));
-                }
-                return Err(error);
+        // A bulk refresh cannot consume the slots needed to recover a live recording.
+        let slots = match source {
+            RequestSource::AutoCheck => &self.auto_slots,
+            RequestSource::RecordingVerification | RequestSource::RecordingRecovery => {
+                &self.verification_slots
             }
+            _ => &self.manual_slots,
         };
-
+        let mut rejected = None;
         for attempt in 0..2 {
             let mut trace = (ticket.is_some()
                 || self
@@ -263,19 +259,39 @@ impl DouyinParser {
                     .as_ref()
                     .is_some_and(|logger| logger.api_enabled()))
             .then(ApiTrace::new);
-            let mut room_requested = false;
+            let mut requested_session = None;
             let mut result = bounded(ticket.as_deref_mut(), async {
-                let needs_session = session.as_ref().is_none_or(|current| {
-                    current.proxy != settings.proxy || current.created_at.elapsed() >= SESSION_TTL
-                });
-                if needs_session {
-                    *session = Some(build_session(settings, session_url).await?);
+                if let Some(trace) = &mut trace {
+                    trace.stage = "session_queue";
                 }
-                room_requested = true;
+                let _permit = slots.acquire().await.expect("parser slots stay open");
+                let session = {
+                    // Only session initialization is serialized. A late rejection
+                    // of an old session must not invalidate another room's refresh.
+                    let mut cached = self.session.lock().await;
+                    if let Some(trace) = &mut trace {
+                        trace.stage = "session";
+                    }
+                    if cached.as_ref().is_some_and(|current| {
+                        rejected
+                            .as_ref()
+                            .is_some_and(|old| Arc::ptr_eq(old, current))
+                    }) {
+                        *cached = None;
+                    }
+                    if cached.as_ref().is_none_or(|current| {
+                        current.proxy != settings.proxy
+                            || current.created_at.elapsed() >= SESSION_TTL
+                    }) {
+                        *cached = Some(Arc::new(build_session(settings, session_url).await?));
+                    }
+                    cached.as_ref().expect("session initialized").clone()
+                };
+                requested_session = Some(session.clone());
                 request_room(
-                    session.as_ref().expect("session initialized"),
+                    &session,
                     &room_id,
-                    settings,
+                    &settings.quality,
                     room_api_url,
                     &mut trace,
                 )
@@ -303,12 +319,11 @@ impl DouyinParser {
             }
             match result {
                 Err(error)
-                    if room_requested
+                    if requested_session.is_some()
                         && ticket.as_ref().is_none_or(|t| t.usable())
                         && should_refresh_session(&error, attempt) =>
                 {
-                    // Build the replacement at the start of the next (also logged) attempt.
-                    *session = None;
+                    rejected = requested_session;
                 }
                 result => return result,
             }
@@ -487,21 +502,21 @@ async fn get_ttwid(client: &reqwest::Client, session_url: &str) -> Result<String
         }
     }
 
-    Err(ParseError::new("无法获取 ttwid cookie，抖音可能更新了接口"))
+    Err(ParseError::new(
+        "无法获取直播间会话标识 ttwid，抖音可能更新了接口",
+    ))
 }
 
 async fn request_room(
     session: &ClientSession,
     room_id: &str,
-    settings: &AppSettings,
+    quality: &str,
     room_api_url: &str,
     trace: &mut Option<ApiTrace>,
 ) -> Result<LiveInfo, ParseError> {
     if let Some(trace) = trace {
         trace.stage = "request";
     }
-    let cookie_value = build_cookie_header(&session.ttwid, &settings.cookie);
-
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(DOUYIN_UA));
     headers.insert(
@@ -510,8 +525,8 @@ async fn request_room(
     );
     headers.insert(
         COOKIE,
-        HeaderValue::from_str(&cookie_value)
-            .map_err(|_| ParseError::new("构建 cookie 失败，可能包含非法字符"))?,
+        HeaderValue::from_str(&format!("ttwid={}", session.ttwid))
+            .map_err(|_| ParseError::new("直播间会话标识 ttwid 格式无效"))?,
     );
 
     let api_url = format!(
@@ -553,7 +568,7 @@ async fn request_room(
         }
     };
     let parsed = if status.is_success() {
-        parse_room_response_with_conclusion(&body, room_id, &settings.quality)
+        parse_room_response_with_conclusion(&body, room_id, quality)
     } else {
         Err(ParseError::http(status))
     };
@@ -672,26 +687,6 @@ fn parse_room_response_with_conclusion(
     ))
 }
 
-fn build_cookie_header(ttwid: &str, user_cookie: &str) -> String {
-    let extra_cookies = user_cookie
-        .split(';')
-        .map(str::trim)
-        .filter(|cookie| !cookie.is_empty())
-        .filter(|cookie| {
-            cookie
-                .split_once('=')
-                .map(|(name, _)| !name.trim().eq_ignore_ascii_case("ttwid"))
-                .unwrap_or(true)
-        })
-        .collect::<Vec<_>>();
-
-    if extra_cookies.is_empty() {
-        format!("ttwid={}", ttwid)
-    } else {
-        format!("ttwid={}; {}", ttwid, extra_cookies.join("; "))
-    }
-}
-
 fn get_best_stream_url(stream_url: &StreamUrl, preferred: &str) -> String {
     // Descending quality; preserve the four existing settings values.
     const QUALITIES: [(&str, &str); 5] = [
@@ -758,8 +753,8 @@ fn get_best_stream_url(stream_url: &StreamUrl, preferred: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_cookie_header, get_best_stream_url, parse_room_response, should_refresh_session,
-        ParseError, StreamUrl, DOUYIN_SESSION_REJECTED_STATUS,
+        get_best_stream_url, parse_room_response, should_refresh_session, ParseError, StreamUrl,
+        DOUYIN_SESSION_REJECTED_STATUS,
     };
     use serde_json::{json, Value};
 
@@ -814,9 +809,8 @@ mod tests {
             ..Default::default()
         });
         let parser = super::DouyinParser {
-            session: tokio::sync::Mutex::new(None),
             logger: Some(logger.clone()),
-            test_endpoints: None,
+            ..super::DouyinParser::new()
         };
         (dir, parser, logger)
     }
@@ -1018,6 +1012,86 @@ mod tests {
         .await
         .is_err());
         assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn blocked_polls_do_not_delay_recovery_or_discard_an_already_refreshed_session() {
+        use super::RequestSource;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let offline = r#"{"data":{"data":[{"status":4}]}}"#;
+        // The two delayed polls share the original session. Only the first 444
+        // should fetch a replacement. The second poll can immediately reuse it.
+        let (base, server) = mock_server(vec![
+            mock_response(200, "{}", true),
+            mock_response(200, offline, false),
+            mock_response(200, "{}", true),
+        ])
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow = format!("http://{}", listener.local_addr().unwrap());
+        let parser = std::sync::Arc::new(super::DouyinParser::new());
+        let mut blocked = vec![];
+        let timeout = std::time::Duration::from_secs(4);
+        for id in 1..=super::AUTO_CHECK_CONCURRENCY {
+            let (parser, slow, base) = (parser.clone(), slow.clone(), base.clone());
+            let poll = tokio::spawn(async move {
+                parser
+                    .parse_with_endpoints(
+                        &format!("https://live.douyin.com/{id}"),
+                        &Default::default(),
+                        RequestSource::AutoCheck,
+                        &base,
+                        &slow,
+                    )
+                    .await
+            });
+            let (mut socket, _) = tokio::time::timeout(timeout, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut request = vec![];
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            blocked.push((socket, poll));
+        }
+        assert_eq!(parser.auto_slots.available_permits(), 0);
+        let registry = crate::recovery::Recoveries::default();
+        let mut ticket = registry.begin(3, 10, "manual", 5).unwrap();
+        let recovered = parser
+            .parse_bounded(
+                "https://live.douyin.com/3",
+                &Default::default(),
+                RequestSource::RecordingRecovery,
+                &base,
+                &base,
+                Some(&mut ticket),
+            )
+            .await
+            .unwrap();
+        assert!(!recovered.is_live);
+        for (mut socket, poll) in blocked {
+            socket
+                .write_all(mock_response(444, "", false).as_bytes())
+                .await
+                .unwrap();
+            let (mut retry, _) = tokio::time::timeout(timeout, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut request = vec![];
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(retry.read_u8().await.unwrap());
+            }
+            retry
+                .write_all(mock_response(200, offline, false).as_bytes())
+                .await
+                .unwrap();
+            assert!(!poll.await.unwrap().unwrap().is_live);
+        }
+        let calls = server.await.unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].starts_with("GET / HTTP") && calls[2].starts_with("GET / HTTP"));
     }
 
     #[tokio::test]
@@ -1357,6 +1431,7 @@ mod tests {
             manually_stopped: false,
             status_success: false,
             exit_code: Some(1),
+            protection: None,
             forced_stop_reason: None,
             wait_error: None,
             stderr_tail: Vec::new(),
@@ -1630,18 +1705,43 @@ mod tests {
         assert_eq!(error.to_string(), "抖音 API 拒绝了当前会话: HTTP 444");
     }
 
-    #[test]
-    fn fresh_ttwid_cannot_be_overridden_by_saved_cookie() {
-        assert_eq!(
-            build_cookie_header(
-                "fresh-token",
-                "__ac_nonce=nonce; ttwid=stale-token; sessionid=session"
-            ),
-            "ttwid=fresh-token; __ac_nonce=nonce; sessionid=session"
-        );
-        assert_eq!(
-            build_cookie_header("fresh-token", "TTWID=stale-token"),
-            "ttwid=fresh-token"
-        );
+    #[tokio::test]
+    async fn legacy_cookie_is_never_sent_even_after_session_refresh() {
+        let settings =
+            serde_json::from_str(r#"{"cookie":"ttwid=stale; sessionid=legacy; __ac_nonce=old"}"#)
+                .unwrap();
+        let (base, server) = mock_server(vec![
+            mock_response(200, "{}", true),
+            mock_response(444, "", false),
+            mock_response(200, "{}", true).replace("test-session", "new-session"),
+            mock_response(200, r#"{"data":{"data":[{"status":4}]}}"#, false),
+        ])
+        .await;
+        let info = super::DouyinParser::new()
+            .parse_with_endpoints(
+                "https://live.douyin.com/123",
+                &settings,
+                super::RequestSource::AutoCheck,
+                &base,
+                &base,
+            )
+            .await
+            .unwrap();
+        assert!(!info.is_live);
+        let calls = server.await.unwrap();
+        assert_eq!(calls.len(), 4);
+        for (request, expected) in calls.iter().zip([
+            None,
+            Some("ttwid=test-session"),
+            None,
+            Some("ttwid=new-session"),
+        ]) {
+            let mut cookies = request.lines().filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("cookie").then(|| value.trim())
+            });
+            assert_eq!(cookies.next(), expected);
+            assert_eq!(cookies.next(), None);
+        }
     }
 }

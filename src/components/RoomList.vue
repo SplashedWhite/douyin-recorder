@@ -109,6 +109,9 @@
             <div v-if="room.auto_record_error" class="automation-error" :title="room.auto_record_error">
               {{ room.auto_record_error }}
             </div>
+            <div v-if="recordingWarning(room.id)" class="automation-error" role="status">
+              {{ recordingWarning(room.id) }}
+            </div>
             <div v-if="recoveryPending(recoveries[room.id]) && !isRecording(room.id)" class="automation-summary" role="status" :title="recoveries[room.id]?.last_error || undefined">
               {{ recoveryText(recoveries[room.id], displayNow) }}
               <div class="automation-summary">停止恢复仍保留监控，稍后可能再次自动录制</div>
@@ -243,6 +246,11 @@ function getInitial(name: string) {
 
 function getActiveTask(roomId: number) {
   return tasks.value.find(t => t.room_id === roomId && t.status === 'recording')
+}
+
+function recordingWarning(roomId: number) {
+  const task = getActiveTask(roomId)
+  return task && store.recordingWarnings[task.id]
 }
 
 function isRecording(roomId: number) {

@@ -15,9 +15,17 @@ const STDERR_TAIL_LINES: usize = 50;
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionStop {
+    LowDisk,
+    Stalled,
+}
+
 #[derive(Debug, Clone)]
 pub struct RecordingExit {
     pub manually_stopped: bool,
+    pub protection: Option<ProtectionStop>,
     pub status_success: bool,
     pub exit_code: Option<i32>,
     pub forced_stop_reason: Option<String>,
@@ -35,6 +43,7 @@ impl RecordingExit {
             manually_stopped,
             status_success,
             exit_code,
+            protection: None,
             forced_stop_reason: None,
             wait_error,
             stderr_tail: Vec::new(),
@@ -91,7 +100,7 @@ async fn stop_ffmpeg(
 }
 
 struct ActiveRecording {
-    stop_tx: Option<oneshot::Sender<()>>,
+    stop_tx: Option<oneshot::Sender<Option<ProtectionStop>>>,
     completion_rx: watch::Receiver<Option<Result<(), String>>>,
     stopped_for_exit: bool,
     stop_requested: bool,
@@ -124,6 +133,9 @@ impl MediaProgress {
     }
     pub fn has_media(&self) -> bool {
         self.latest_us > 0
+    }
+    pub fn media_us(&self) -> u64 {
+        self.latest_us
     }
     pub fn stable(&self) -> bool {
         self.ended
@@ -378,8 +390,14 @@ impl Recorder {
         let logger = self.logger.clone();
         tokio::spawn(async move {
             let mut exit = tokio::select! {
+                biased;
+                reason = &mut stop_rx => {
+                    let mut exit = stop_ffmpeg(&mut child, stdin, GRACEFUL_STOP_TIMEOUT).await;
+                    exit.protection = reason.ok().flatten();
+                    exit.manually_stopped = exit.protection.is_none();
+                    exit
+                },
                 result = child.wait() => RecordingExit::from_status(result, false),
-                _ = &mut stop_rx => stop_ffmpeg(&mut child, stdin, GRACEFUL_STOP_TIMEOUT).await,
             };
             progress.lock().unwrap().ended = Some(tokio::time::Instant::now());
             if let Some(reader) = progress_task {
@@ -414,7 +432,7 @@ impl Recorder {
         };
 
         if let Some(stop_tx) = stop_tx {
-            let _ = stop_tx.send(());
+            let _ = stop_tx.send(None);
         }
 
         tokio::time::timeout(STOP_WAIT_TIMEOUT, async {
@@ -442,11 +460,38 @@ impl Recorder {
             .map(|record| record.progress.lock().unwrap().clone())
     }
 
+    pub fn monitoring_progress(&self, task_id: i64) -> Option<MediaProgress> {
+        let records = self.active_records.lock().ok()?;
+        let record = records.get(&task_id)?;
+        record.stop_tx.as_ref()?;
+        let progress = record.progress.lock().unwrap();
+        progress.running().then(|| progress.clone())
+    }
+
+    // A protection stop still goes through normal FFmpeg finalization. Only an
+    // explicit user stop should suppress a pending stall recovery.
+    pub fn request_protective_stop(&self, task_id: i64, reason: ProtectionStop) -> bool {
+        let mut records = self.active_records.lock().unwrap();
+        let Some(record) = records.get_mut(&task_id) else {
+            return false;
+        };
+        if record.stop_requested
+            || record.stopped_for_exit
+            || !record.progress.lock().unwrap().running()
+        {
+            return false;
+        }
+        record
+            .stop_tx
+            .take()
+            .is_some_and(|sender| sender.send(Some(reason)).is_ok())
+    }
+
     pub fn request_stop(&self, task_id: i64) {
         if let Some(record) = self.active_records.lock().unwrap().get_mut(&task_id) {
             record.stop_requested = true;
             if let Some(sender) = record.stop_tx.take() {
-                let _ = sender.send(());
+                let _ = sender.send(None);
             }
         }
     }
@@ -478,7 +523,7 @@ impl Recorder {
                 receiver: recording.completion_rx.clone(),
             });
             if let Some(sender) = recording.stop_tx.take() {
-                let _ = sender.send(());
+                let _ = sender.send(None);
             }
         }
         Ok(completions)
@@ -563,7 +608,7 @@ impl Drop for Recorder {
         if let Ok(mut records) = self.active_records.lock() {
             for (_, mut recording) in records.drain() {
                 if let Some(stop_tx) = recording.stop_tx.take() {
-                    let _ = stop_tx.send(());
+                    let _ = stop_tx.send(None);
                 }
             }
         }
@@ -847,6 +892,7 @@ mod tests {
             manually_stopped: false,
             status_success: false,
             exit_code: Some(1),
+            protection: None,
             forced_stop_reason: None,
             wait_error: None,
             stderr_tail: tail,
@@ -885,6 +931,7 @@ mod tests {
             manually_stopped: true,
             status_success: true,
             exit_code: Some(0),
+            protection: None,
             forced_stop_reason: None,
             wait_error: None,
             stderr_tail: vec![],

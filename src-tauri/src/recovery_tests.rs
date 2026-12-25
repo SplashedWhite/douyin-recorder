@@ -4,6 +4,63 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[tokio::test]
+async fn auto_checks_prioritize_unchecked_then_oldest_due_and_skip_pending_rooms() {
+    let f = Fixture::new(false, vec![], Duration::ZERO).await;
+    let state = f.app.state::<AppState>();
+    let (older, fresh, delayed) = {
+        let db = state.db.lock().unwrap();
+        let add = |id| {
+            db.add_room_full("douyin", id, "", "", "", "", false)
+                .unwrap()
+        };
+        let rooms = (add("124"), add("125"), add("126"));
+        for id in [f.room, rooms.0, rooms.1, rooms.2] {
+            db.set_room_auto_record(id, true, Some("2099-01-01T00:00:00Z"))
+                .unwrap();
+        }
+        rooms
+    };
+    state.auto_recorder.mark_failure(delayed, 30, true);
+    state.auto_recorder.mark_immediate(older);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    state.auto_recorder.mark_immediate(f.room);
+    let due = |pending: &AutoChecks| {
+        auto_tick(f.app.handle(), pending)
+            .unwrap()
+            .into_iter()
+            .map(|room| room.id)
+            .collect::<Vec<_>>()
+    };
+    let mut pending = AutoChecks::new();
+    assert_eq!(due(&pending), vec![fresh, older]);
+    pending.insert(fresh, tokio::spawn(std::future::pending()));
+    assert_eq!(due(&pending), vec![older]);
+    pending.insert(older, tokio::spawn(std::future::pending()));
+    {
+        let db = state.db.lock().unwrap();
+        db.set_room_auto_record(delayed, true, Some("2020-01-01T00:00:00Z"))
+            .unwrap();
+        let mut scheduled = db.get_room(f.room).unwrap();
+        scheduled.auto_record_enabled = false;
+        scheduled.auto_record_daily_time = Some("00:00".into());
+        db.save_room_automation(&scheduled).unwrap();
+    }
+    assert!(due(&pending).is_empty());
+    {
+        let db = state.db.lock().unwrap();
+        assert!(!db.get_room(delayed).unwrap().auto_record_enabled);
+        let scheduled = db.get_room(f.room).unwrap();
+        assert!(scheduled.auto_record_enabled && scheduled.last_schedule_trigger_date.is_some());
+    }
+    for (_, handle) in pending {
+        handle.abort();
+    }
+    state.auto_recorder.mark_success(older, 30);
+    state.auto_recorder.mark_success(fresh, 30);
+    assert_eq!(due(&AutoChecks::new()), vec![f.room]);
+}
+
 struct Fixture {
     app: tauri::App<tauri::test::MockRuntime>,
     dir: tempfile::TempDir,
@@ -214,6 +271,118 @@ fn offline() -> String {
 }
 
 #[tokio::test]
+async fn pending_manual_refresh_cannot_overwrite_newer_monitor_state() {
+    let f = Fixture::new(false, vec![(200, offline())], Duration::from_millis(250)).await;
+    let state = f.app.state::<AppState>();
+    let app = f.app.handle().clone();
+    let room = f.room;
+    let refresh =
+        tokio::spawn(async move { refresh_room_internal(&app.state::<AppState>(), room).await });
+    f.until(|_| f.requests.load(Ordering::SeqCst) == 1).await;
+    state
+        .db
+        .lock()
+        .unwrap()
+        .set_room_auto_record(room, true, Some("2099-01-01T00:00:00Z"))
+        .unwrap();
+    let current = refresh.await.unwrap().unwrap();
+    assert!(current.auto_record_enabled && current.is_live);
+    assert!(state.db.lock().unwrap().get_room(room).unwrap().is_live);
+}
+
+#[tokio::test]
+async fn disk_stop_detaches_recovery_pauses_monitoring_and_keeps_existing_file() {
+    let f = Fixture::new(false, vec![], Duration::ZERO).await;
+    let state = f.app.state::<AppState>();
+    let task = {
+        let db = state.db.lock().unwrap();
+        let mut room = db.get_room(f.room).unwrap();
+        room.auto_monitor_mode = AutoMonitorMode::Continuous;
+        room.auto_record_daily_time = Some("18:30".into());
+        auto_policy::set_enabled(&mut room, true, 6, Utc::now());
+        db.save_room_automation(&room).unwrap();
+        let task = db.add_task(f.room, "auto").unwrap();
+        db.update_task_status_and_path(task, "recording", Some(&f.input))
+            .unwrap();
+        task
+    };
+    let ticket = state
+        .recoveries
+        .begin(f.room, task - 1, "auto", 120)
+        .unwrap();
+    state.recoveries.started(&ticket, task).unwrap();
+    let exit = RecordingExit {
+        manually_stopped: false,
+        status_success: true,
+        exit_code: Some(0),
+        protection: Some(ProtectionStop::LowDisk),
+        forced_stop_reason: None,
+        wait_error: None,
+        stderr_tail: vec![],
+    };
+    let work = Arc::new(state.lifecycle.operation().unwrap());
+    recovery_runtime::recording_exit(
+        f.app.handle().clone(),
+        task,
+        f.room,
+        exit,
+        tokio::sync::watch::channel(false).0,
+        None,
+        work,
+    )
+    .await
+    .unwrap();
+    assert!(!state.recoveries.busy(f.room));
+    assert_eq!(f.requests.load(Ordering::SeqCst), 0);
+    let db = state.db.lock().unwrap();
+    assert_eq!(db.get_task(task).unwrap().status, "interrupted");
+    assert!(std::fs::metadata(&f.input).unwrap().len() > 0);
+    let room = db.get_room(f.room).unwrap();
+    assert!(!room.auto_record_enabled);
+    assert!(room.auto_record_error.unwrap().contains("磁盘"));
+    assert_eq!(room.auto_record_daily_time.as_deref(), Some("18:30"));
+}
+
+#[tokio::test]
+async fn stalled_capture_uses_watchdog_then_resumes_to_a_new_file() {
+    let mut f = Fixture::new(false, vec![(200, live()), (200, offline())], Duration::ZERO).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // The first FFmpeg waits for HTTP headers. The recovery endpoint still
+    // points at the local finite fixture, so the replacement completes.
+    f.input = format!("http://{}/stalled.flv", listener.local_addr().unwrap());
+    let first = f.start(false, false).await;
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        header.push(socket.read_u8().await.unwrap());
+    }
+    // Move only the software clock. FFmpeg's real read timeout has not elapsed.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(125)).await;
+    tokio::time::resume();
+    f.until(|s| s.recorder.monitoring_progress(first.id).is_none())
+        .await;
+    let state = f.app.state::<AppState>();
+    assert!(!state.recorder.stop_requested(first.id));
+    assert!(!state
+        .recorder
+        .request_protective_stop(first.id, ProtectionStop::LowDisk));
+    drop(socket);
+    f.idle().await;
+    let db = state.db.lock().unwrap();
+    let tasks = db.get_all_tasks().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0].recovery_from_task_id, Some(first.id));
+    assert_eq!(tasks[0].status, "completed");
+    assert_ne!(tasks[0].file_path, first.file_path);
+    assert_eq!(tasks[1].status, "failed"); // No bytes received before the stall.
+    assert_eq!(f.requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn auto_spawn_failure_pauses_monitoring_after_a_single_task() {
     let temp = tempfile::tempdir().unwrap();
     let missing = temp.path().join("missing-ffmpeg.exe");
@@ -231,10 +400,10 @@ async fn auto_spawn_failure_pauses_monitoring_after_a_single_task() {
         set_room_auto_record(app.clone(), f.app.state(), f.room, true)
             .await
             .unwrap();
-        let snapshot = next_due_auto_room(app).unwrap().unwrap();
+        let snapshot = auto_tick(app, &AutoChecks::new()).unwrap().pop().unwrap();
         check_auto_room(app, snapshot).await.unwrap();
         f.idle().await;
-        assert!(next_due_auto_room(app).unwrap().is_none());
+        assert!(auto_tick(app, &AutoChecks::new()).unwrap().is_empty());
         let db = state.db.lock().unwrap();
         let room = db.get_room(f.room).unwrap();
         assert!(!room.auto_record_enabled);
@@ -331,6 +500,7 @@ async fn segment_finalize_errors_release_room_preserve_files_and_allow_exit() {
             manually_stopped: failure != "manifest",
             status_success: true,
             exit_code: Some(0),
+            protection: None,
             forced_stop_reason: None,
             wait_error: None,
             stderr_tail: vec![],
@@ -635,7 +805,7 @@ async fn monitor_switch_cancels_only_automatic_pending_recovery_and_ticks_respec
             room.auto_record_until = Some((Utc::now() - ChronoDuration::seconds(1)).to_rfc3339());
             db.save_room_automation(&room).unwrap();
         }
-        process_auto_deadlines_and_schedules(f.app.handle()).unwrap();
+        let due = auto_tick(f.app.handle(), &AutoChecks::new()).unwrap();
         assert!(
             f.app
                 .state::<AppState>()
@@ -646,7 +816,7 @@ async fn monitor_switch_cancels_only_automatic_pending_recovery_and_ticks_respec
                 .unwrap()
                 .auto_record_enabled
         );
-        assert!(next_due_auto_room(f.app.handle()).unwrap().is_none());
+        assert!(due.is_empty());
         set_room_auto_record(f.app.handle().clone(), f.app.state(), f.room, false)
             .await
             .unwrap();
@@ -689,6 +859,7 @@ async fn local_start_error_ends_recovery_and_keeps_the_original_file() {
             manually_stopped: false,
             status_success: true,
             exit_code: Some(0),
+            protection: None,
             forced_stop_reason: None,
             wait_error: None,
             stderr_tail: vec![],

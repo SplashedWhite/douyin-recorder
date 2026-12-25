@@ -45,19 +45,6 @@
 
       <div class="settings-section">
         <div class="section-header">
-          <span class="section-label">Cookie</span>
-          <span class="section-hint">遇到反爬限制时填入浏览器 Cookie</span>
-        </div>
-        <el-input
-          v-model="form.cookie"
-          placeholder="__ac_nonce=xxx; __ac_signature=xxx"
-          clearable
-          size="large"
-        />
-      </div>
-
-      <div class="settings-section">
-        <div class="section-header">
           <span class="section-label">画质偏好</span>
         </div>
         <el-select v-model="form.quality" size="large" style="width: 100%">
@@ -187,7 +174,7 @@
           <div class="auto-setting-row">
             <div>
               <div class="auto-setting-label">软件断流恢复</div>
-              <div class="auto-setting-hint">默认关闭，开启后在录制意外退出时重新确认直播、获取新地址并续录，无需持续监控</div>
+              <div class="auto-setting-hint">默认关闭。开启后，录制意外退出或进度持续停滞时会复核直播状态，仍在直播则获取新地址续录。</div>
             </div>
             <el-switch v-model="form.recording_recovery_enabled" aria-label="软件断流恢复" />
           </div>
@@ -202,6 +189,7 @@
             </div>
           </div>
         </div>
+        <div class="quality-note">媒体时间和文件大小同时停止增长 60 秒后提醒。仅开启恢复时才会在停滞至少 120 秒后停止旧进程并尝试续录，等待时间会随网络超时和重连设置延长。</div>
         <div class="quality-note">恢复会创建新文件，历史记录标注“断流恢复”。保存关闭开关后立即取消待恢复流程，已开始的录制继续运行。</div>
         <div class="quality-note">房间的“停止恢复”保留监控和定时配置，稍后可能再次自动录制。重试间隔固定为 3、5、10、20 秒，之后每次 20 秒。</div>
       </div>
@@ -222,6 +210,7 @@
           <el-switch v-model="form.organize_recordings_by_anchor" aria-label="按主播分文件夹" />
         </div>
         <div class="quality-note">首次录制时按主播昵称和直播间编号创建固定文件夹，主播改名后继续使用。仅影响新录制，已有文件保留原位置。</div>
+        <div class="quality-note">剩余空间低于 2 GiB 时提醒。低于 512 MiB 时暂停该房间的监控，停止录制并保留已有文件。请释放空间后重新开启监控。</div>
       </div>
 
       <div class="settings-section">
@@ -444,7 +433,6 @@ getVersion().then(v => { version.value = v })
 const form = reactive({
   close_behavior: 'exit' as AppSettings['close_behavior'],
   proxy: '',
-  cookie: '',
   quality: DEFAULT_QUALITY,
   recordings_dir: '',
   organize_recordings_by_anchor: false,
@@ -485,7 +473,6 @@ async function onOpen() {
   void refreshLogInfo()
   form.close_behavior = store.settings.close_behavior ?? 'exit'
   form.proxy = store.settings.proxy
-  form.cookie = store.settings.cookie
   form.quality = normalizeQuality(store.settings.quality)
   form.recordings_dir = store.settings.recordings_dir || ''
   form.organize_recordings_by_anchor = store.settings.organize_recordings_by_anchor ?? false

@@ -15,6 +15,7 @@ mod lifecycle;
 mod migration;
 mod parser;
 mod recorder;
+mod recording_health;
 mod recording_log;
 mod recording_paths;
 mod recovery;
@@ -35,7 +36,7 @@ use auto_recorder::AutoRecorder;
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use database::{Database, LiveRoom, RecordTask};
 use parser::{DouyinParser, LiveInfo, RequestSource};
-use recorder::{Recorder, RecordingExit};
+use recorder::{ProtectionStop, Recorder, RecordingExit};
 use serde::Serialize;
 use serde_json::json;
 use settings::AppSettings;
@@ -134,6 +135,9 @@ fn classify_recording(
 ) -> &'static str {
     if file_size <= 0 {
         return "failed";
+    }
+    if exit.protection.is_some() {
+        return "interrupted";
     }
     if exit.manually_stopped {
         return if exit.stopped_cleanly() {
@@ -272,18 +276,43 @@ fn apply_live_info_in_db(db: &Database, room_id: i64, info: &LiveInfo) -> Result
 }
 
 async fn refresh_room_internal(state: &AppState, room_id: i64) -> Result<LiveRoom, String> {
-    let douyin_url = {
+    let snapshot = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        let room = db.get_room(room_id).map_err(|e| e.to_string())?;
-        format!("https://live.douyin.com/{}", room.room_id)
+        db.get_room(room_id).map_err(|e| e.to_string())?
     };
+    let douyin_url = format!("https://live.douyin.com/{}", snapshot.room_id);
     let app_settings = state.settings();
     let info = state
         .parser
         .parse_douyin_url(&douyin_url, &app_settings, RequestSource::ManualRefresh)
         .await
         .map_err(|e| e.to_string())?;
-    apply_live_info(state, room_id, &info)
+    // The refresh may have waited behind a batch while monitoring or recovery
+    // already published a more recent snapshot.
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let current = db.get_room(room_id).map_err(|e| e.to_string())?;
+    if current.auto_record_revision != snapshot.auto_record_revision
+        || state.recoveries.busy(room_id)
+    {
+        return Ok(current);
+    }
+    apply_live_info_in_db(&db, room_id, &info)
+}
+
+fn pause_for_low_disk(state: &AppState, room: &mut LiveRoom) -> (&'static str, Option<String>) {
+    if !room.auto_record_enabled {
+        return ("state_changed", None);
+    }
+    auto_policy::set_enabled(
+        room,
+        false,
+        state.settings().auto_monitor_window_hours,
+        Utc::now(),
+    );
+    state.auto_recorder.clear(room.id);
+    let message = "磁盘空间不足，监控已暂停，请释放空间后重新开启".to_string();
+    room.auto_record_error = Some(message.clone());
+    ("paused", Some(message))
 }
 
 // Called with the database lock held, before publishing a finished task.
@@ -296,6 +325,9 @@ fn apply_post_recording_auto_policy(
     verification: Option<LiveVerification>,
     rate_limited: bool,
 ) -> (&'static str, Option<String>) {
+    if exit.protection == Some(ProtectionStop::LowDisk) {
+        return pause_for_low_disk(state, room);
+    }
     let settings = state.settings();
     let offline = matches!(verification, Some(LiveVerification::Offline));
     match auto_policy::post_record_action(
@@ -413,7 +445,7 @@ async fn finalize_recording_exit(
         if let Some((verification, limited, message)) = verified {
             rate_limited = limited;
             (Some(verification), message)
-        } else if exit.manually_stopped {
+        } else if exit.manually_stopped || exit.protection == Some(ProtectionStop::LowDisk) {
             (None, None)
         } else {
             let room = {
@@ -492,6 +524,20 @@ async fn finalize_recording_exit(
         }
         _ => verification_message,
     };
+    if let Some(reason) = exit.protection {
+        let cause = match reason {
+            ProtectionStop::LowDisk => "磁盘剩余空间不足 512 MiB",
+            ProtectionStop::Stalled => "录制进度持续停滞",
+        };
+        let result = if original_size <= 0 {
+            "没有生成有效文件"
+        } else if !exit.stopped_cleanly() {
+            "已保留现有文件，末尾可能不完整"
+        } else {
+            "已保留现有文件"
+        };
+        message = Some(format!("{cause}，已停止本次录制，{result}"));
+    }
     if let Some(output) = segment_output {
         let result = segment_runtime::finish_segments(&app, task_id, status, work).await;
         let db = state.db.lock().map_err(|e| e.to_string())?;
@@ -615,6 +661,7 @@ async fn finalize_recording_exit(
 enum StartRecordError {
     Superseded,
     AlreadyRunning,
+    LowDisk(String),
     Transient(String),
     Fatal(String),
 }
@@ -624,7 +671,9 @@ impl std::fmt::Display for StartRecordError {
         match self {
             Self::Superseded => f.write_str("自动录制设置已变化或监控已结束"),
             Self::AlreadyRunning => f.write_str("该直播间已经在录制或结束处理中"),
-            Self::Transient(message) | Self::Fatal(message) => f.write_str(message),
+            Self::Transient(message) | Self::Fatal(message) | Self::LowDisk(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -713,6 +762,7 @@ async fn start_record_from_info_inner(
     }
     let recordings_dir = recording_paths::prepare_directory(&app_settings, &db, &mut room)
         .map_err(StartRecordError::Fatal)?;
+    recording_health::require_space(&recordings_dir, 0).map_err(StartRecordError::LowDisk)?;
     let task_id = db.add_task(room_id, trigger).map_err(fatal)?;
     if let Some((_, previous)) = recovery {
         db.link_recovery(task_id, previous).map_err(fatal)?;
@@ -772,6 +822,8 @@ async fn start_record_from_info_inner(
         db.set_segment_output(task_id, output).map_err(fatal)?;
     }
     let exit_app = app.clone();
+    let (monitor_stop, monitor_rx) = tokio::sync::watch::channel(false);
+    let health_stop = monitor_stop.subscribe();
     let start_result = (|| -> Result<RecordTask, String> {
         if let Some(output) = &segment_output {
             let manifest = std::path::Path::new(&output.manifest_path);
@@ -805,7 +857,6 @@ async fn start_record_from_info_inner(
             *revision = room.auto_record_revision;
         }
         let published_task = db.get_task(task_id).map_err(|e| e.to_string())?;
-        let (monitor_stop, monitor_rx) = tokio::sync::watch::channel(false);
         let work = Arc::new(state.lifecycle.operation()?);
         let monitor = segment_output.clone().map(|output| {
             tokio::spawn(segment_runtime::monitor(
@@ -897,6 +948,15 @@ async fn start_record_from_info_inner(
         json!({"trigger": trigger}),
     );
     state.auto_recorder.mark_recording_started(room_id);
+    tokio::spawn(recording_health::watch(
+        app.clone(),
+        room_id,
+        task_id,
+        output_str,
+        segment_output,
+        recording_health::stall_limit(&app_settings),
+        health_stop,
+    ));
     if let Some((ticket, _)) = recovery {
         if let Some(status) = state.recoveries.started(ticket, task_id) {
             recovery_runtime::publish(app, status, "process_started");
@@ -1048,105 +1108,92 @@ async fn check_auto_room(app: &AppHandle, mut snapshot: LiveRoom) -> Result<(), 
         Err(StartRecordError::Transient(message)) => {
             handle_check_error(app, &snapshot, message, false, false)
         }
-        Err(StartRecordError::Fatal(message)) => {
+        Err(StartRecordError::Fatal(message) | StartRecordError::LowDisk(message)) => {
             handle_check_error(app, &snapshot, message, false, true)
         }
     }
 }
 
-fn process_auto_deadlines_and_schedules(app: &AppHandle) -> Result<(), String> {
+type AutoChecks = std::collections::HashMap<i64, tokio::task::JoinHandle<()>>;
+
+fn auto_tick(app: &AppHandle, pending: &AutoChecks) -> Result<Vec<LiveRoom>, String> {
     let state = app.state::<AppState>();
     let Ok(_operation) = state.lifecycle.operation() else {
-        return Ok(());
+        return Ok(vec![]);
     };
+    let capacity = parser::AUTO_CHECK_CONCURRENCY.saturating_sub(pending.len());
     let settings = state.settings();
     let db = state.db.lock().map_err(|e| e.to_string())?;
+    let rooms = db.get_all_rooms().map_err(|e| e.to_string())?;
+    if !rooms
+        .iter()
+        .any(|r| r.auto_record_enabled || r.auto_record_daily_time.is_some())
+    {
+        return Ok(vec![]);
+    }
+    let running_rooms = db.running_room_ids().map_err(|e| e.to_string())?;
+    let mut candidates = Vec::new();
     let now = Local::now();
-    for mut room in db.get_all_rooms().map_err(|e| e.to_string())? {
-        let running = db
-            .has_running_tasks_for_room(room.id)
-            .map_err(|e| e.to_string())?
-            || state.recoveries.busy(room.id);
+    let utc = now.with_timezone(&Utc);
+    for mut room in rooms {
+        let running = running_rooms.contains(&room.id) || state.recoveries.busy(room.id);
         let action = auto_policy::tick(&mut room, running, settings.auto_monitor_window_hours, now);
-        let (reason, message) = match action {
-            TickAction::None => continue,
+        let event = match action {
+            TickAction::None => None,
             TickAction::Scheduled => {
                 if room.auto_record_retry_at.is_none() && !running {
                     state.auto_recorder.mark_immediate(room.id);
                 }
-                ("schedule_triggered", "每日定时已触发，开始监控直播状态")
+                Some(("schedule_triggered", "每日定时已触发，开始监控直播状态"))
             }
             TickAction::Expired => {
                 state.auto_recorder.clear(room.id);
-                ("window_expired", "自动录制监控时间已结束")
+                Some(("window_expired", "自动录制监控时间已结束"))
             }
         };
-        let room = db.save_room_automation(&room).map_err(|e| e.to_string())?;
-        emit_auto_recording_event(app, room, reason, Some(message.to_string()));
-    }
-    Ok(())
-}
-
-fn next_due_auto_room(app: &AppHandle) -> Result<Option<LiveRoom>, String> {
-    let state = app.state::<AppState>();
-    if state.lifecycle.is_exiting() {
-        return Ok(None);
-    }
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    let now = Utc::now();
-    for room in db.get_all_rooms().map_err(|e| e.to_string())? {
-        let running = db
-            .has_running_tasks_for_room(room.id)
-            .map_err(|e| e.to_string())?
-            || state.recoveries.busy(room.id);
-        let due = retry_is_due(&room, now) && state.auto_recorder.is_due(room.id);
+        if let Some((reason, message)) = event {
+            room = db.save_room_automation(&room).map_err(|e| e.to_string())?;
+            emit_auto_recording_event(app, room.clone(), reason, Some(message.to_string()));
+        }
+        // Schedule transitions must still run when all network slots are busy.
+        if capacity == 0 || pending.contains_key(&room.id) || !room.auto_record_enabled {
+            continue;
+        }
+        let next = state.auto_recorder.next_check(room.id);
+        let due =
+            retry_is_due(&room, utc) && next.is_none_or(|time| time <= std::time::Instant::now());
         if should_poll_auto_room(
             room.auto_record_enabled,
-            monitor_is_expired(&room, now),
+            monitor_is_expired(&room, utc),
             running,
             due,
         ) {
-            return Ok(Some(room));
+            candidates.push((next, room));
         }
     }
-    Ok(None)
+    drop(db);
+    candidates.sort_unstable_by_key(|(next, room)| (*next, room.id));
+    Ok(candidates
+        .into_iter()
+        .take(capacity)
+        .map(|(_, room)| room)
+        .collect())
 }
 
 async fn auto_record_loop(app: AppHandle) {
+    let mut pending = AutoChecks::new();
     loop {
-        if let Err(error) = process_auto_deadlines_and_schedules(&app) {
-            recording_log::event(
-                "ERROR",
-                "auto_schedule_failed",
-                None,
-                None,
-                json!({"error": error}),
-            );
-        }
-        match next_due_auto_room(&app) {
-            Ok(Some(room)) => {
-                let room_id = room.id;
-                if let Err(error) = check_auto_room(&app, room).await {
-                    let state = app.state::<AppState>();
-                    let delay = state.auto_recorder.mark_failure(
-                        room_id,
-                        state.settings().auto_check_interval_secs,
-                        false,
-                    );
-                    recording_log::event(
-                        "ERROR",
-                        "auto_check_failed",
-                        None,
-                        Some(room_id),
-                        json!({"error": error, "retry_at": (Utc::now() + ChronoDuration::seconds(delay as i64)).to_rfc3339()}),
-                    );
+        pending.retain(|_, handle| !handle.is_finished());
+        match auto_tick(&app, &pending) {
+            Ok(rooms) => {
+                for room in rooms {
+                    pending.insert(room.id, tokio::spawn(run_auto_check(app.clone(), room)));
                 }
             }
-            Ok(None) => {}
             Err(error) => {
                 recording_log::event(
                     "ERROR",
-                    "auto_selection_failed",
+                    "auto_schedule_failed",
                     None,
                     None,
                     json!({"error": error}),
@@ -1154,6 +1201,25 @@ async fn auto_record_loop(app: AppHandle) {
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn run_auto_check(app: AppHandle, room: LiveRoom) {
+    let room_id = room.id;
+    if let Err(error) = check_auto_room(&app, room).await {
+        let state = app.state::<AppState>();
+        let delay = state.auto_recorder.mark_failure(
+            room_id,
+            state.settings().auto_check_interval_secs,
+            false,
+        );
+        recording_log::event(
+            "ERROR",
+            "auto_check_failed",
+            None,
+            Some(room_id),
+            json!({"error": error, "retry_at": (Utc::now() + ChronoDuration::seconds(delay as i64)).to_rfc3339()}),
+        );
     }
 }
 
@@ -1590,6 +1656,7 @@ async fn stop_record(
                     manually_stopped: true,
                     status_success: false,
                     exit_code: None,
+                    protection: None,
                     forced_stop_reason: None,
                     wait_error: Some("未找到对应的 FFmpeg 进程".to_string()),
                     stderr_tail: Vec::new(),
@@ -1847,6 +1914,7 @@ mod tests {
             manually_stopped,
             status_success,
             exit_code: Some(if status_success { 0 } else { 1 }),
+            protection: None,
             forced_stop_reason: None,
             wait_error: None,
             stderr_tail: Vec::new(),
