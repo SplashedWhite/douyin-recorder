@@ -1,4 +1,6 @@
 use crate::auto_policy::AutoMonitorMode;
+use crate::segment_store::{read_segment, SEGMENT_COLUMNS};
+use crate::segments::SegmentOutput;
 use rusqlite::{Connection, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -25,6 +27,12 @@ pub struct LiveRoom {
     pub last_schedule_trigger_date: Option<String>,
 }
 
+impl LiveRoom {
+    pub fn identity(&self) -> (&str, &str) {
+        (&self.platform, &self.room_id)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordTask {
     pub id: i64,
@@ -38,7 +46,7 @@ pub struct RecordTask {
     pub recovery_from_task_id: Option<i64>,
     pub conversion_state: String,
     pub conversion_error: Option<String>,
-    pub segment_output: Option<crate::segments::SegmentOutput>,
+    pub segment_output: Option<SegmentOutput>,
     pub segments: Vec<crate::segments::RecordSegment>,
 }
 
@@ -233,6 +241,8 @@ impl Database {
             }
         }
 
+        self.init_room_identity()?;
+
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS record_tasks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -282,9 +292,49 @@ impl Database {
         Ok(())
     }
 
+    fn init_room_identity(&self) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let has_duplicates: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM live_rooms GROUP BY platform, room_id HAVING COUNT(*) > 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_duplicates {
+            // Old rows own separate history and automation settings. Guard new
+            // identities without rewriting them or making the database unopenable.
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS live_rooms_lookup ON live_rooms(platform, room_id);
+                 CREATE TRIGGER IF NOT EXISTS live_rooms_guard_insert BEFORE INSERT ON live_rooms
+                 WHEN EXISTS(SELECT 1 FROM live_rooms WHERE platform = NEW.platform AND room_id = NEW.room_id)
+                 BEGIN SELECT RAISE(ABORT, '该直播间已在监控列表中'); END;
+                 CREATE TRIGGER IF NOT EXISTS live_rooms_guard_update BEFORE UPDATE OF platform, room_id ON live_rooms
+                 WHEN (NEW.platform != OLD.platform OR NEW.room_id != OLD.room_id)
+                  AND EXISTS(SELECT 1 FROM live_rooms WHERE platform = NEW.platform AND room_id = NEW.room_id)
+                 BEGIN SELECT RAISE(ABORT, '该直播间已在监控列表中'); END;",
+            )?;
+        } else {
+            // Also upgrades a legacy database after its last duplicate was removed.
+            tx.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS live_rooms_identity ON live_rooms(platform, room_id);
+                 DROP TRIGGER IF EXISTS live_rooms_guard_insert;
+                 DROP TRIGGER IF EXISTS live_rooms_guard_update;
+                 DROP INDEX IF EXISTS live_rooms_lookup;",
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn matching_room_ids(&self, platform: &str, room_id: &str) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM live_rooms WHERE platform = ?1 AND room_id = ?2 ORDER BY id",
+        )?;
+        let ids = stmt.query_map([platform, room_id], |row| row.get(0))?;
+        ids.collect()
+    }
+
     pub fn get_all_rooms(&self) -> Result<Vec<LiveRoom>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, platform, room_id, anchor_name, room_title, cover_url, avatar_url, is_live, created_at, auto_record_enabled, auto_record_daily_time, auto_record_until, last_schedule_trigger_date, auto_monitor_mode, auto_record_retry_at, auto_record_error, auto_record_revision, recording_folder FROM live_rooms"
+            "SELECT id, platform, room_id, anchor_name, room_title, cover_url, avatar_url, is_live, created_at, auto_record_enabled, auto_record_daily_time, auto_record_until, last_schedule_trigger_date, auto_monitor_mode, auto_record_retry_at, auto_record_error, auto_record_revision, recording_folder FROM live_rooms ORDER BY id"
         )?;
 
         let rooms = stmt
@@ -502,55 +552,63 @@ impl Database {
     }
 
     pub fn get_all_tasks(&self) -> Result<Vec<RecordTask>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, room_id, status, start_time, end_time, file_path, file_size, trigger, recovery_from_task_id, conversion_state, conversion_error FROM record_tasks ORDER BY id DESC"
-        )?;
-
-        let tasks = stmt
-            .query_map([], |row| {
-                Ok(RecordTask {
-                    id: row.get(0)?,
-                    room_id: row.get(1)?,
-                    status: row.get(2)?,
-                    start_time: row.get(3)?,
-                    end_time: row.get(4)?,
-                    file_path: row.get(5)?,
-                    file_size: row.get(6)?,
-                    trigger: row.get(7)?,
-                    recovery_from_task_id: row.get(8)?,
-                    conversion_state: row.get(9)?,
-                    conversion_error: row.get(10)?,
-                    segment_output: self.get_segment_output(row.get(0)?)?,
-                    segments: self.get_segments(row.get(0)?)?,
-                })
-            })?
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(tasks)
+        self.query_tasks(None)
     }
 
     pub fn get_task(&self, id: i64) -> Result<RecordTask> {
-        self.conn.query_row(
-            "SELECT id, room_id, status, start_time, end_time, file_path, file_size, trigger, recovery_from_task_id, conversion_state, conversion_error FROM record_tasks WHERE id = ?1",
-            [id],
-            |row| {
-                Ok(RecordTask {
-                    id: row.get(0)?,
-                    room_id: row.get(1)?,
-                    status: row.get(2)?,
-                    start_time: row.get(3)?,
-                    end_time: row.get(4)?,
-                    file_path: row.get(5)?,
-                    file_size: row.get(6)?,
-                    trigger: row.get(7)?,
-                    recovery_from_task_id: row.get(8)?,
-                    conversion_state: row.get(9)?,
-                    conversion_error: row.get(10)?,
-                    segment_output: self.get_segment_output(row.get(0)?)?,
-                    segments: self.get_segments(row.get(0)?)?,
-                })
-            },
-        )
+        self.query_tasks(Some(id))?
+            .pop()
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    // Keep rows for one task contiguous so the parent and output JSON are
+    // decoded only once. LEFT JOIN also preserves single files and empty sessions.
+    fn query_tasks(&self, task_id: Option<i64>) -> Result<Vec<RecordTask>> {
+        const SEGMENT_START: usize = 12;
+        let filter = if task_id.is_some() {
+            "WHERE t.id = ?1"
+        } else {
+            ""
+        };
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT t.id, t.room_id, t.status, t.start_time, t.end_time, t.file_path, t.file_size,
+                    t.trigger, t.recovery_from_task_id, t.conversion_state, t.conversion_error,
+                    o.output_json, {SEGMENT_COLUMNS}
+             FROM record_tasks t
+             LEFT JOIN segment_outputs o ON o.task_id = t.id
+             LEFT JOIN record_segments s ON s.task_id = t.id
+             {filter}
+             ORDER BY t.id DESC, s.segment_index ASC"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(task_id))?;
+        let mut tasks: Vec<RecordTask> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            let segment = row
+                .get::<_, Option<i64>>(SEGMENT_START)?
+                .map(|_| read_segment(row, SEGMENT_START))
+                .transpose()?;
+            if let Some(task) = tasks.last_mut().filter(|task| task.id == id) {
+                task.segments.extend(segment);
+                continue;
+            }
+            tasks.push(RecordTask {
+                id,
+                room_id: row.get(1)?,
+                status: row.get(2)?,
+                start_time: row.get(3)?,
+                end_time: row.get(4)?,
+                file_path: row.get(5)?,
+                file_size: row.get(6)?,
+                trigger: row.get(7)?,
+                recovery_from_task_id: row.get(8)?,
+                conversion_state: row.get(9)?,
+                conversion_error: row.get(10)?,
+                segment_output: row.get(11)?,
+                segments: segment.into_iter().collect(),
+            });
+        }
+        Ok(tasks)
     }
 
     pub fn add_task(&self, room_id: i64, trigger: &str) -> Result<i64> {
@@ -658,35 +716,38 @@ impl Database {
 
     pub fn reconcile_incomplete_tasks(&self) -> Result<()> {
         self.conn.execute("UPDATE record_tasks SET conversion_state = 'failed', conversion_error = '上次转换未完成，请检查原文件后重试' WHERE conversion_state IN ('queued', 'converting')", [])?;
-        self.recover_segments()?;
+        self.conn.execute("UPDATE record_segments SET conversion_state = 'failed', conversion_error = '上次转换未正常完成，已保留文件，可重试转换' WHERE conversion_state IN ('queued', 'converting')", [])?;
+        // Completed history needs no filesystem recovery. Finish the read
+        // before touching files or writing the recovered task states.
         let stale_tasks = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, file_path FROM record_tasks WHERE status IN ('recording', 'finalizing')",
+                "SELECT t.id, t.file_path, o.output_json FROM record_tasks t
+                 LEFT JOIN segment_outputs o ON o.task_id = t.id
+                 WHERE t.status IN ('recording', 'finalizing')",
             )?;
             let tasks = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<SegmentOutput>>(2)?,
+                    ))
                 })?
                 .collect::<Result<Vec<_>>>()?;
             tasks
         };
 
-        for (id, file_path) in stale_tasks {
-            if self.get_segment_output(id)?.is_some() {
-                let size = self.segment_total_size(id)?;
-                self.finish_task(
-                    id,
-                    if size > 0 { "interrupted" } else { "failed" },
-                    None,
-                    size,
-                )?;
-                continue;
-            }
-            let file_size = file_path
-                .as_deref()
-                .and_then(|path| std::fs::metadata(path).ok())
-                .map(|metadata| metadata.len() as i64)
-                .unwrap_or(0);
+        for (id, file_path, output) in stale_tasks {
+            let file_size = if let Some(output) = output {
+                self.recover_segments(id, &output)?;
+                self.segment_total_size(id)?
+            } else {
+                file_path
+                    .as_deref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .map(|metadata| metadata.len() as i64)
+                    .unwrap_or(0)
+            };
             let status = if file_size > 0 {
                 "interrupted"
             } else {
@@ -702,8 +763,133 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::Database;
+    use crate::segments::SegmentOutput;
     use rusqlite::Connection;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn history_query_count_is_independent_of_task_count() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SELECTS: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::new(&dir.path().join("history.db")).unwrap();
+        let room = db
+            .add_room_full("douyin", "123", "", "", "", "", false)
+            .unwrap();
+        let tx = db.conn.unchecked_transaction().unwrap();
+        for i in 0..1000 {
+            let id = db.add_task(room, "manual").unwrap();
+            if i % 10 == 0 {
+                let output = SegmentOutput::new(dir.path(), &format!("task_{id}"), 60);
+                db.set_segment_output(id, &output).unwrap();
+                db.add_segment(id, 1, &output.path(1), "2026-01-01 00:00:00")
+                    .unwrap();
+                db.finish_task(id, "completed", None, 100).unwrap();
+            } else {
+                db.finish_task(id, "completed", Some("video.mp4"), 100)
+                    .unwrap();
+            }
+        }
+        tx.execute(
+            "UPDATE record_segments SET status = 'completed', file_size = 100",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        db.conn.trace(Some(|sql| {
+            if sql.trim_start().starts_with("SELECT") {
+                SELECTS.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        let tasks = db.get_all_tasks().unwrap();
+        let history = SELECTS.swap(0, Ordering::Relaxed);
+        db.reconcile_incomplete_tasks().unwrap();
+        let startup = SELECTS.swap(0, Ordering::Relaxed);
+        db.conn.trace(None);
+        assert_eq!(tasks.len(), 1000);
+        assert_eq!(tasks.iter().map(|t| t.segments.len()).sum::<usize>(), 100);
+        assert_eq!(history, 1, "one SELECT for the entire task list");
+        assert_eq!(startup, 1, "no per-task queries for completed history");
+    }
+
+    #[test]
+    fn history_preserves_task_order_segment_order_and_hidden_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(&dir.path().join("mixed.db")).unwrap();
+        assert!(db.get_all_tasks().unwrap().is_empty());
+        let room = db
+            .add_room_full("douyin", "123", "", "", "", "", false)
+            .unwrap();
+        let single = db.add_task(room, "manual").unwrap();
+        db.finish_task(single, "interrupted", Some("first.flv"), 123)
+            .unwrap();
+        assert!(db.claim_task_conversion(single).unwrap());
+        db.fail_task_conversion(single, "保留原文件").unwrap();
+
+        let split = db.add_task(room, "auto").unwrap();
+        db.link_recovery(split, single).unwrap();
+        db.update_task_status(split, "recording").unwrap();
+        let output = SegmentOutput::new(dir.path(), "主播 100%", 60);
+        db.set_segment_output(split, &output).unwrap();
+        for index in [3, 1, 2] {
+            std::fs::write(output.path(index), b"data").unwrap();
+            db.add_segment(split, index, &output.path(index), "2026-01-01 00:00:00")
+                .unwrap();
+        }
+        let parts = db.get_segments(split).unwrap();
+        for part in &parts[..2] {
+            db.close_segment(part.id, "completed", "2026-01-01 00:01:00")
+                .unwrap();
+        }
+        assert!(db.hide_segment(parts[0].id).unwrap());
+        assert!(db.claim_segment_conversion(parts[1].id).unwrap());
+        let empty = db.add_task(room, "manual").unwrap();
+        db.set_segment_output(empty, &SegmentOutput::new(dir.path(), "empty", 120))
+            .unwrap();
+
+        let tasks = db.get_all_tasks().unwrap();
+        assert_eq!(
+            tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            [empty, split, single]
+        );
+        assert_eq!(tasks[0].segment_output.as_ref().unwrap().duration_secs, 120);
+        assert!(tasks[0].segments.is_empty());
+        let task = &tasks[1];
+        assert_eq!(task.trigger, "auto");
+        assert_eq!(task.recovery_from_task_id, Some(single));
+        assert_eq!(
+            task.segment_output.as_ref().unwrap().file_prefix,
+            output.file_prefix
+        );
+        assert_eq!(
+            task.segments
+                .iter()
+                .map(|part| part.segment_index)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(task.segments[0].deleted);
+        assert_eq!(task.segments[1].conversion_state, "queued");
+        assert_eq!(task.segments[2].status, "recording");
+        assert_eq!(
+            serde_json::to_value(&task.segments).unwrap(),
+            serde_json::to_value(db.get_segments(split).unwrap()).unwrap()
+        );
+        assert!(tasks[2].segment_output.is_none() && tasks[2].segments.is_empty());
+        assert_eq!(tasks[2].file_path.as_deref(), Some("first.flv"));
+        assert_eq!(tasks[2].conversion_error.as_deref(), Some("保留原文件"));
+        for task in tasks {
+            let one = db.get_task(task.id).unwrap();
+            assert_eq!(
+                serde_json::to_value(one).unwrap(),
+                serde_json::to_value(task).unwrap()
+            );
+        }
+        assert!(matches!(
+            db.get_task(-1),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ));
+    }
 
     #[test]
     fn migration_includes_committed_data_still_in_wal() {
@@ -940,9 +1126,74 @@ mod tests {
             Some("legacy-anchor_legacy-room")
         );
         assert_eq!(db.get_task(1).unwrap().status, "completed");
+        assert_eq!(
+            db.matching_room_ids("douyin", "legacy-room").unwrap(),
+            [1, 2]
+        );
+        assert!(db
+            .add_room_full("douyin", "legacy-room", "third", "", "", "", false)
+            .is_err());
+        let other = db
+            .add_room_full("douyin", "new-room", "", "", "", "", false)
+            .unwrap();
+        assert!(db
+            .add_room_full("douyin", "new-room", "", "", "", "", false)
+            .is_err());
+        assert!(db
+            .conn
+            .execute(
+                "UPDATE live_rooms SET room_id = 'legacy-room' WHERE id = ?1",
+                [other]
+            )
+            .is_err());
+        assert_eq!(db.get_room(other).unwrap().room_id, "new-room");
+        db.delete_room_cascade(2).unwrap();
+        assert!(db
+            .add_room_full("douyin", "legacy-room", "", "", "", "", false)
+            .is_err());
+        drop(db);
+        let db = Database::new(&db_path).unwrap();
+        assert_eq!(db.matching_room_ids("douyin", "legacy-room").unwrap(), [1]);
+        assert_eq!(db.get_task(1).unwrap().room_id, 1);
+        assert!(db
+            .add_room_full("douyin", "legacy-room", "", "", "", "", false)
+            .is_err());
         drop(db);
         let _ = std::fs::remove_file(db_path);
         let _ = std::fs::remove_dir(temp_dir);
+    }
+
+    #[test]
+    fn unique_rooms_are_keyed_by_platform_and_room_id_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unique.db");
+        let db = Database::new(&path).unwrap();
+        let id = db
+            .add_room_full("douyin", "123", "主播", "", "", "", false)
+            .unwrap();
+        db.bind_recording_folder(id, "first_123").unwrap();
+        db.set_room_auto_record(id, true, Some("2099-01-01T00:00:00Z"))
+            .unwrap();
+        let task = db.add_task(id, "auto").unwrap();
+        drop(db);
+        let db = Database::new(&path).unwrap();
+        let error = db
+            .add_room_full("douyin", "123", "改名", "", "", "", true)
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error().unwrap().extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+        );
+        let original = db.get_room(id).unwrap();
+        assert_eq!(original.anchor_name, "主播");
+        assert_eq!(original.recording_folder.as_deref(), Some("first_123"));
+        assert!(original.auto_record_enabled);
+        assert_eq!(db.get_task(task).unwrap().room_id, id);
+        db.add_room_full("other", "123", "主播", "", "", "", false)
+            .unwrap();
+        db.add_room_full("douyin", "456", "主播", "", "", "", false)
+            .unwrap();
+        assert_eq!(db.get_all_rooms().unwrap().len(), 3);
     }
 
     #[test]

@@ -15,6 +15,7 @@ mod lifecycle;
 mod migration;
 mod parser;
 mod recorder;
+mod recording_files;
 mod recording_health;
 mod recording_log;
 mod recording_paths;
@@ -690,7 +691,7 @@ impl std::fmt::Display for StartRecordError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Superseded => f.write_str("自动录制设置已变化或监控已结束"),
-            Self::AlreadyRunning => f.write_str("该直播间已经在录制或结束处理中"),
+            Self::AlreadyRunning => f.write_str("该直播间已经在录制、收尾或断流恢复中"),
             Self::Transient(message) | Self::Fatal(message) | Self::LowDisk(message) => {
                 f.write_str(message)
             }
@@ -727,6 +728,27 @@ async fn start_record_from_info(
     result
 }
 
+// Legacy cards retain independent settings and history but share one capture.
+// Only the recovery that owns this card may bypass its own recovery reservation.
+fn room_capture_busy(
+    state: &AppState,
+    db: &Database,
+    room: &LiveRoom,
+    recovering: bool,
+) -> rusqlite::Result<bool> {
+    for id in db.matching_room_ids(&room.platform, &room.room_id)? {
+        let busy = if recovering && id == room.id {
+            db.has_capturing_tasks_for_room(id)?
+        } else {
+            state.recoveries.busy(id) || db.has_unfinished_recording(id)?
+        };
+        if busy {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn start_record_from_info_inner(
     app: &AppHandle,
     state: &AppState,
@@ -754,19 +776,11 @@ async fn start_record_from_info_inner(
         {
             return Err(StartRecordError::Superseded);
         }
-    } else if state.recoveries.busy(room_id) {
-        return Err(StartRecordError::AlreadyRunning);
-    }
-    if (if recovery.is_some() {
-        db.has_capturing_tasks_for_room(room_id)
-    } else {
-        db.has_unfinished_recording(room_id)
-    })
-    .map_err(fatal)?
-    {
-        return Err(StartRecordError::AlreadyRunning);
     }
     let mut room = db.get_room(room_id).map_err(fatal)?;
+    if room_capture_busy(state, &db, &room, recovery.is_some()).map_err(fatal)? {
+        return Err(StartRecordError::AlreadyRunning);
+    }
     if recovery.is_none()
         && trigger == "auto"
         && !auto_revision
@@ -1019,10 +1033,7 @@ fn handle_check_error(
     }
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let mut room = db.get_room(snapshot.id).map_err(|e| e.to_string())?;
-    let running = db
-        .has_unfinished_recording(room.id)
-        .map_err(|e| e.to_string())?
-        || state.recoveries.busy(room.id);
+    let running = room_capture_busy(&state, &db, &room, false).map_err(|e| e.to_string())?;
     if !auto_policy::accepts_check(&room, snapshot.auto_record_revision, running, Utc::now()) {
         return Ok(());
     }
@@ -1086,10 +1097,7 @@ async fn check_auto_room(app: &AppHandle, mut snapshot: LiveRoom) -> Result<(), 
     {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let room = db.get_room(snapshot.id).map_err(|e| e.to_string())?;
-        let running = db
-            .has_unfinished_recording(room.id)
-            .map_err(|e| e.to_string())?
-            || state.recoveries.busy(room.id);
+        let running = room_capture_busy(&state, &db, &room, false).map_err(|e| e.to_string())?;
         if !auto_policy::accepts_check(&room, snapshot.auto_record_revision, running, Utc::now()) {
             return Ok(());
         }
@@ -1144,20 +1152,22 @@ fn auto_tick(app: &AppHandle, pending: &AutoChecks) -> Result<Vec<LiveRoom>, Str
     let capacity = parser::AUTO_CHECK_CONCURRENCY.saturating_sub(pending.len());
     let settings = state.settings();
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    let rooms = db.get_all_rooms().map_err(|e| e.to_string())?;
+    let mut rooms = db.get_all_rooms().map_err(|e| e.to_string())?;
     if !rooms
         .iter()
         .any(|r| r.auto_record_enabled || r.auto_record_daily_time.is_some())
     {
         return Ok(vec![]);
     }
-    let running_rooms = db.recording_room_ids().map_err(|e| e.to_string())?;
-    let mut candidates = Vec::new();
+    let mut running_rooms = db.recording_room_ids().map_err(|e| e.to_string())?;
     let now = Local::now();
     let utc = now.with_timezone(&Utc);
-    for mut room in rooms {
-        let running = running_rooms.contains(&room.id) || state.recoveries.busy(room.id);
-        let action = auto_policy::tick(&mut room, running, settings.auto_monitor_window_hours, now);
+    for room in &mut rooms {
+        if state.recoveries.busy(room.id) {
+            running_rooms.insert(room.id);
+        }
+        let running = running_rooms.contains(&room.id);
+        let action = auto_policy::tick(room, running, settings.auto_monitor_window_hours, now);
         let event = match action {
             TickAction::None => None,
             TickAction::Scheduled => {
@@ -1172,31 +1182,44 @@ fn auto_tick(app: &AppHandle, pending: &AutoChecks) -> Result<Vec<LiveRoom>, Str
             }
         };
         if let Some((reason, message)) = event {
-            room = db.save_room_automation(&room).map_err(|e| e.to_string())?;
+            *room = db.save_room_automation(room).map_err(|e| e.to_string())?;
             emit_auto_recording_event(app, room.clone(), reason, Some(message.to_string()));
         }
-        // Schedule transitions must still run when all network slots are busy.
-        if capacity == 0 || pending.contains_key(&room.id) || !room.auto_record_enabled {
+    }
+    drop(db);
+    // Run each card's schedule, then reserve one check per physical room. The
+    // oldest enabled card owns the check interval, including its retry backoff.
+    if capacity == 0 {
+        return Ok(vec![]);
+    }
+    let mut reserved: std::collections::HashSet<_> = rooms
+        .iter()
+        .filter(|r| running_rooms.contains(&r.id) || pending.contains_key(&r.id))
+        .map(LiveRoom::identity)
+        .collect();
+    let mut candidates = Vec::new();
+    for room in &rooms {
+        if !room.auto_record_enabled {
             continue;
         }
+        let running = !reserved.insert(room.identity());
         let next = state.auto_recorder.next_check(room.id);
         let due =
-            retry_is_due(&room, utc) && next.is_none_or(|time| time <= std::time::Instant::now());
+            retry_is_due(room, utc) && next.is_none_or(|time| time <= std::time::Instant::now());
         if should_poll_auto_room(
             room.auto_record_enabled,
-            monitor_is_expired(&room, utc),
+            monitor_is_expired(room, utc),
             running,
             due,
         ) {
             candidates.push((next, room));
         }
     }
-    drop(db);
     candidates.sort_unstable_by_key(|(next, room)| (*next, room.id));
     Ok(candidates
         .into_iter()
         .take(capacity)
-        .map(|(_, room)| room)
+        .map(|(_, room)| room.clone())
         .collect())
 }
 
@@ -1312,9 +1335,24 @@ fn get_rooms(state: State<AppState>) -> Result<Vec<LiveRoom>, String> {
     db.get_all_rooms().map_err(|e| e.to_string())
 }
 
+fn ensure_room_absent(db: &Database, platform: &str, room_id: &str) -> Result<(), String> {
+    let ids = db
+        .matching_room_ids(platform, room_id)
+        .map_err(|e| e.to_string())?;
+    if !ids.is_empty() {
+        return Err(format!("直播间 {room_id} 已在监控列表中，请勿重复添加"));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn add_room(state: State<'_, AppState>, url: String) -> Result<LiveRoom, String> {
     let _operation = state.lifecycle.operation()?;
+    let room_id = parser::extract_room_id(&url).map_err(|e| e.to_string())?;
+    {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        ensure_room_absent(&db, "douyin", &room_id)?;
+    }
     let app_settings = state.settings();
     let info = state
         .parser
@@ -1322,6 +1360,8 @@ async fn add_room(state: State<'_, AppState>, url: String) -> Result<LiveRoom, S
         .await
         .map_err(|e| e.to_string())?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
+    // Another add may have completed during the network request.
+    ensure_room_absent(&db, &info.platform, &info.room_id)?;
     let room_id = db
         .add_room_full(
             &info.platform,
@@ -1549,6 +1589,9 @@ async fn start_record(
     let douyin_url = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let room = db.get_room(room_id).map_err(|e| e.to_string())?;
+        if room_capture_busy(&state, &db, &room, false).map_err(|e| e.to_string())? {
+            return Err(StartRecordError::AlreadyRunning.to_string());
+        }
         format!("https://live.douyin.com/{}", room.room_id)
     };
     let app_settings = state.settings();
@@ -1831,6 +1874,7 @@ pub fn run() {
             delete_room,
             get_room_task_count,
             get_tasks,
+            recording_files::open_recording_file,
             delete_task,
             start_record,
             stop_record,

@@ -63,7 +63,7 @@
             <button
               v-if="canAccessFile(task)"
               class="icon-btn primary"
-              @click="openFile(task)"
+              @click="openRecording(task, 'open')"
               title="打开文件"
             >
               <el-icon :size="15"><FolderOpened /></el-icon>
@@ -71,7 +71,7 @@
             <button
               v-if="canAccessFile(task)"
               class="icon-btn primary"
-              @click="openFolder(task)"
+              @click="openRecording(task, 'reveal')"
               title="打开文件夹"
             >
               <el-icon :size="15"><Folder /></el-icon>
@@ -105,7 +105,7 @@ import { computed } from 'vue'
 import { useRecorderStore } from '../stores/recorder'
 import { ElMessage } from 'element-plus'
 import { Delete, VideoPause, FolderOpened, Folder, Switch } from '@element-plus/icons-vue'
-import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener'
+import { invoke } from '@tauri-apps/api/core'
 import type { RecordSegment } from '../types'
 import { recordingRows, type TaskRow } from '../utils/recordingRows'
 
@@ -215,27 +215,15 @@ async function stopRecord(task: TaskRow) {
   }
 }
 
-async function openFile(task: TaskRow) {
-  if (!task.file_path) {
-    ElMessage.warning('文件路径为空')
-    return
-  }
+async function openRecording(task: TaskRow, action: 'open' | 'reveal') {
   try {
-    await openPath(task.file_path)
+    await invoke('open_recording_file', {
+      taskId: task.id,
+      segmentId: task.segmentId ?? null,
+      reveal: action === 'reveal',
+    })
   } catch (e) {
-    ElMessage.error(`打开文件失败: ${e}`)
-  }
-}
-
-async function openFolder(task: TaskRow) {
-  if (!task.file_path) {
-    ElMessage.warning('文件路径为空')
-    return
-  }
-  try {
-    await revealItemInDir(task.file_path)
-  } catch (e) {
-    ElMessage.error(`打开文件夹失败: ${e}`)
+    ElMessage.error(String(e))
   }
 }
 

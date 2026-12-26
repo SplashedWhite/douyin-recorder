@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
+import * as vue from 'vue'
+import { parse, compileScript } from 'vue/compiler-sfc'
 
 // Compile the same pure presentation helper used by TaskList, without a browser.
 const source = readFileSync(new URL('../src/utils/recordingRows.ts', import.meta.url), 'utf8')
@@ -17,6 +19,50 @@ function segment(index, overrides = {}) {
     status: 'completed', conversion_state: 'idle', deleted: false, conversion_error: null,
     start_time: `2026-09-25 0${index}:00:00`, ...overrides }
 }
+
+test('open and reveal send only record IDs and an action, even when the displayed path is stale', async () => {
+  const component = readFileSync(new URL('../src/components/TaskList.vue', import.meta.url), 'utf8')
+  const script = compileScript(parse(component).descriptor, { id: 'task-file-test' })
+  const code = ts.transpileModule(script.content, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const store = vue.reactive({ settings: {}, tasks: [
+    session({ id: 9, status: 'completed', segment_output: null, file_path: 'D:/旧位置/旧文件.flv' }),
+    session({ segments: [segment(1), segment(2, { status: 'recording' })] }),
+  ] })
+  const calls = [], errors = []
+  const dependencies = {
+    vue, pinia: { storeToRefs: vue.toRefs }, '../utils/recordingRows': { recordingRows },
+    '../stores/recorder': { useRecorderStore: () => store },
+    '@element-plus/icons-vue': {},
+    'element-plus': { ElMessage: { error: e => errors.push(e) } },
+    '@tauri-apps/api/core': { invoke: async (name, args) => {
+      calls.push([name, args])
+      if (calls.length === 3) throw '找不到录制文件'
+    } },
+  }
+  const exports = {}
+  new Function('require', 'exports', code)(name => {
+    assert.ok(name in dependencies, name)
+    return dependencies[name]
+  }, exports)
+  const state = exports.default.setup({}, { expose() {} })
+  const rows = state.tasks.value
+  const whole = rows.find(row => row.id === 9)
+  const part = rows.find(row => row.segmentId === 101)
+  assert.equal(state.canAccessFile(whole), true)
+  assert.equal(state.canAccessFile(part), true)
+  assert.equal(state.canAccessFile(rows.find(row => row.segmentId === 102)), false)
+  await state.openRecording(whole, 'open')
+  await state.openRecording(part, 'reveal')
+  await state.openRecording(part, 'open')
+  assert.deepEqual(calls, [
+    ['open_recording_file', { taskId: 9, segmentId: null, reveal: false }],
+    ['open_recording_file', { taskId: 42, segmentId: 101, reveal: true }],
+    ['open_recording_file', { taskId: 42, segmentId: 101, reveal: false }],
+  ])
+  assert.deepEqual(errors, ['找不到录制文件'])
+})
 
 test('each segment is a row and stopping the active segment still addresses the parent session', () => {
   const task = session({ segments: [segment(1, { conversion_state: 'converting' }), segment(2, { status: 'recording' })] })

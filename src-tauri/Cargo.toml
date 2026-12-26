@@ -1,6 +1,6 @@
 [package]
 name = "douyin-recorder"
-version = "0.1.15"
+version = "0.1.16"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -39,5 +39,6 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 libc = "0.2"
 
 [dev-dependencies]
+rusqlite = { version = "0.31", features = ["trace"] }
 tokio = { version = "1", features = ["test-util"] }
 tauri = { version = "2", features = ["test"] }

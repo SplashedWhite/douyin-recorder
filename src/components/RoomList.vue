@@ -77,6 +77,9 @@
           <!-- Info -->
           <div class="room-info">
             <div class="room-name">{{ room.anchor_name || '未知主播' }}</div>
+            <div v-if="duplicateRooms.has(room.id)" class="automation-summary warning">
+              历史重复项 · 房间 {{ room.room_id }} · 卡片 #{{ room.id }}
+            </div>
             <div class="room-title">{{ room.room_title || '暂无标题' }}</div>
             <div class="room-status" :class="{ live: room.is_live }">
               <span class="status-dot"></span>
@@ -127,7 +130,7 @@
               :type="isRecording(room.id) ? 'warning' : 'primary'"
               @click="toggleRecord(room)"
               class="record-btn"
-              :disabled="!isRecording(room.id) && isFinalizing(room.id)"
+              :disabled="!isRecording(room.id) && (isFinalizing(room.id) || !!duplicateRooms.get(room.id)?.busyElsewhere)"
               :title="isRecording(room.id) && room.auto_monitor_mode === 'continuous' && room.auto_record_enabled ? '停止当前录制，同时关闭该房间的持续监控' : undefined"
             >
               <el-icon v-if="isRecording(room.id)" class="btn-icon"><VideoPause /></el-icon>
@@ -208,7 +211,7 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import { recoveryPending, recoveryText } from '../utils/recovery'
 import { Plus, Delete, VideoPlay, VideoPause, Refresh, Timer, Setting } from '@element-plus/icons-vue'
@@ -261,6 +264,31 @@ function isFinalizing(roomId: number) {
   return !isRecording(roomId) && tasks.value.some(task => task.room_id === roomId && task.status === 'finalizing')
 }
 
+// Keep legacy cards visible and their controls independent. Only the card that
+// started a recording can stop it. Monitor priority follows the oldest active ID.
+const duplicateRooms = computed(() => {
+  const groups = new Map<string, LiveRoom[]>()
+  for (const room of rooms.value) {
+    const key = JSON.stringify([room.platform, room.room_id])
+    const group = groups.get(key)
+    if (group) group.push(room)
+    else groups.set(key, [room])
+  }
+  const result = new Map<number, { busyElsewhere?: string, monitorId?: number }>()
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    group.sort((a, b) => a.id - b.id)
+    const monitorId = group.find(room => room.auto_record_enabled)?.id
+    const busy = group.find(({ id }) => isRecording(id) || isFinalizing(id) || recoveryPending(recoveries.value[id]))
+    const activity = busy && (isRecording(busy.id) ? '正在录制' : isFinalizing(busy.id) ? '正在收尾' : '正在恢复录制')
+    for (const { id } of group) {
+      const busyElsewhere = busy && busy.id !== id ? `卡片 #${busy.id} ${activity}` : undefined
+      result.set(id, { busyElsewhere, monitorId })
+    }
+  }
+  return result
+})
+
 async function stopRecovery(roomId: number) {
   try { await store.cancelRecovery(roomId) } catch (error) { ElMessage.error(`停止恢复失败: ${error}`) }
 }
@@ -270,6 +298,8 @@ function getAutoRecordText(room: LiveRoom) {
 }
 
 function getAutomationSummary(room: LiveRoom) {
+  const duplicate = duplicateRooms.value.get(room.id)
+  if (duplicate?.busyElsewhere) return duplicate.busyElsewhere
   if (recoveryPending(recoveries.value[room.id])) return '断流恢复期间暂停常规自动检测'
   const mode = room.auto_monitor_mode === 'continuous' ? '持续监控' : '限时监控'
   if (room.auto_record_error && !room.auto_record_enabled) return `${mode}已暂停 · 需要处理`
@@ -280,6 +310,9 @@ function getAutomationSummary(room: LiveRoom) {
       return `限时监控 · 每天 ${room.auto_record_daily_time} 开启`
     }
     return `${mode} · 未开启`
+  }
+  if (duplicate?.monitorId && duplicate.monitorId !== room.id) {
+    return `由卡片 #${duplicate.monitorId} 检测开播，当前卡片等待接替`
   }
   if (room.auto_record_retry_at) {
     const remaining = new Date(room.auto_record_retry_at).getTime() - displayNow.value
@@ -381,10 +414,11 @@ async function refreshAllRooms() {
 }
 
 async function handleAdd() {
-  if (!newUrl.value.trim()) return
+  const url = newUrl.value.trim()
+  if (!url || loading.value) return
   try {
-    await store.addRoom(newUrl.value)
-    newUrl.value = ''
+    await store.addRoom(url)
+    if (newUrl.value.trim() === url) newUrl.value = ''
     ElMessage.success('添加成功')
   } catch (e) {
     ElMessage.error(`添加失败: ${e}`)

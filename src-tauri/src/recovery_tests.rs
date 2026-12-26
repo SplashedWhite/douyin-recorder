@@ -271,6 +271,117 @@ fn offline() -> String {
 }
 
 #[tokio::test]
+async fn duplicate_links_skip_network_and_concurrent_adds_create_only_one_room() {
+    let f = Fixture::new(false, vec![], Duration::from_millis(50)).await;
+    for url in [
+        "  https://live.douyin.com/123?from=test  ",
+        "https://live.douyin.com/123#section",
+        "live.douyin.com/123/",
+    ] {
+        let error = add_room(f.app.state(), url.into()).await.unwrap_err();
+        assert!(error.contains("已在监控列表中"), "{error}");
+    }
+    assert_eq!(f.requests.load(Ordering::SeqCst), 0);
+    let (a, b) = tokio::join!(
+        add_room(f.app.state(), "https://live.douyin.com/456?source=1".into()),
+        add_room(f.app.state(), "https://live.douyin.com/456/#test".into())
+    );
+    let (room, error) = match (a, b) {
+        (Ok(room), Err(error)) | (Err(error), Ok(room)) => (room, error),
+        result => panic!("expected one successful add and one duplicate: {result:?}"),
+    };
+    assert_eq!(room.room_id, "456");
+    assert!(error.contains("已在监控列表中"), "{error}");
+    let state = f.app.state::<AppState>();
+    let db = state.db.lock().unwrap();
+    assert_eq!(db.get_all_rooms().unwrap().len(), 2);
+    assert_eq!(db.matching_room_ids("douyin", "456").unwrap(), [room.id]);
+    assert_eq!(db.get_room(f.room).unwrap().anchor_name, "anchor");
+}
+
+#[tokio::test]
+async fn legacy_duplicates_share_checks_and_exclude_parallel_capture_and_recovery() {
+    let f = Fixture::new(false, vec![], Duration::ZERO).await;
+    let state = f.app.state::<AppState>();
+    let other = {
+        let mut db = state.db.lock().unwrap();
+        // Recreate a pre-upgrade database with two independently configured cards.
+        db.conn
+            .execute_batch("DROP INDEX live_rooms_identity")
+            .unwrap();
+        let other = db
+            .add_room_full("douyin", "123", "old", "", "", "", false)
+            .unwrap();
+        for id in [f.room, other] {
+            db.set_room_auto_record(id, true, Some("2099-01-01T00:00:00Z"))
+                .unwrap();
+        }
+        *db = Database::new(db.path()).unwrap();
+        other
+    };
+    let due = |pending: &AutoChecks| {
+        auto_tick(f.app.handle(), pending)
+            .unwrap()
+            .into_iter()
+            .map(|room| room.id)
+            .collect::<Vec<_>>()
+    };
+    let mut pending = AutoChecks::new();
+    assert_eq!(due(&pending), [f.room]);
+    pending.insert(other, tokio::spawn(std::future::pending()));
+    assert!(due(&pending).is_empty());
+    pending.remove(&other).unwrap().abort();
+    state.auto_recorder.mark_success(f.room, 60);
+    assert!(due(&pending).is_empty());
+    let id = {
+        let db = state.db.lock().unwrap();
+        db.set_room_auto_record(f.room, false, None).unwrap();
+        db.add_task(other, "auto").unwrap()
+    };
+    assert_eq!(due(&pending), [other]);
+    state.auto_recorder.mark_immediate(f.room);
+    state
+        .db
+        .lock()
+        .unwrap()
+        .set_room_auto_record(f.room, true, Some("2099-01-01T00:00:00Z"))
+        .unwrap();
+    assert_eq!(due(&pending), [f.room]);
+    for status in ["recording", "finalizing"] {
+        state
+            .db
+            .lock()
+            .unwrap()
+            .update_task_status(id, status)
+            .unwrap();
+        assert!(due(&pending).is_empty());
+        assert!(matches!(
+            f.try_start(false, false).await,
+            Err(StartRecordError::AlreadyRunning)
+        ));
+    }
+    state
+        .db
+        .lock()
+        .unwrap()
+        .finish_task(id, "interrupted", Some("old.flv"), 123)
+        .unwrap();
+    let ticket = state.recoveries.begin(other, id, "auto", 60).unwrap();
+    assert!(due(&pending).is_empty());
+    let error = start_record(f.app.handle().clone(), f.app.state(), f.room)
+        .await
+        .unwrap_err();
+    assert!(error.contains("已经在录制"), "{error}");
+    assert!(state.recoveries.owns(&ticket));
+    assert_eq!(f.requests.load(Ordering::SeqCst), 0);
+    state.recoveries.end(&ticket, "cancelled", None).unwrap();
+    assert_eq!(due(&pending), [f.room]);
+    let db = state.db.lock().unwrap();
+    assert_eq!(db.get_all_tasks().unwrap().len(), 1);
+    assert_eq!(db.get_task(id).unwrap().room_id, other);
+}
+
+#[tokio::test]
 async fn pending_manual_refresh_cannot_overwrite_newer_monitor_state() {
     let f = Fixture::new(false, vec![(200, offline())], Duration::from_millis(250)).await;
     let state = f.app.state::<AppState>();

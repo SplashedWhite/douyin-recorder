@@ -1,6 +1,18 @@
 use crate::database::Database;
 use crate::segments::{segment_time, ManifestEntry, ManifestReader, RecordSegment, SegmentOutput};
-use rusqlite::{params, OptionalExtension, Result};
+use rusqlite::{params, Result};
+
+// Shared by standalone segment reads and the task history join.
+pub(crate) const SEGMENT_COLUMNS: &str =
+    "s.id, s.task_id, s.segment_index, s.file_path, s.file_size, s.start_time,
+     s.end_time, s.status, s.conversion_state, s.conversion_error, s.deleted";
+
+impl rusqlite::types::FromSql for SegmentOutput {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        serde_json::from_str(value.as_str()?)
+            .map_err(|error| rusqlite::types::FromSqlError::Other(Box::new(error)))
+    }
+}
 
 impl Database {
     pub(crate) fn init_segments(&self) -> Result<()> {
@@ -24,37 +36,22 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_segment_output(&self, task_id: i64) -> Result<Option<SegmentOutput>> {
-        let json: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT output_json FROM segment_outputs WHERE task_id = ?1",
-                [task_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        json.map(|json| {
-            serde_json::from_str(&json).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })
-        })
-        .transpose()
-    }
-
     pub fn get_segments(&self, task_id: i64) -> Result<Vec<RecordSegment>> {
-        let mut statement = self.conn.prepare("SELECT id, task_id, segment_index, file_path, file_size, start_time, end_time, status, conversion_state, conversion_error, deleted FROM record_segments WHERE task_id = ?1 ORDER BY segment_index")?;
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT {SEGMENT_COLUMNS} FROM record_segments s WHERE s.task_id = ?1 ORDER BY s.segment_index"
+        ))?;
         let rows = statement
-            .query_map([task_id], read_segment)?
+            .query_map([task_id], |row| read_segment(row, 0))?
             .collect::<Result<Vec<_>>>()?;
         Ok(rows)
     }
 
     pub fn get_segment(&self, id: i64) -> Result<RecordSegment> {
-        self.conn.query_row("SELECT id, task_id, segment_index, file_path, file_size, start_time, end_time, status, conversion_state, conversion_error, deleted FROM record_segments WHERE id = ?1", [id], read_segment)
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {SEGMENT_COLUMNS} FROM record_segments s WHERE s.id = ?1"
+            ))?
+            .query_row([id], |row| read_segment(row, 0))
     }
 
     pub fn add_segment(
@@ -203,45 +200,32 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) fn recover_segments(&self) -> Result<()> {
-        let mut statement = self.conn.prepare("SELECT task_id FROM segment_outputs")?;
-        let tasks = statement
-            .query_map([], |row| row.get::<_, i64>(0))?
-            .collect::<Result<Vec<_>>>()?;
-        for task_id in tasks {
-            let task = self.get_task(task_id)?;
-            if !matches!(task.status.as_str(), "recording" | "finalizing") {
-                continue;
-            }
-            let output = task.segment_output.as_ref().unwrap();
-            // Missing/moved media must not prevent the application from starting.
-            let entries = ManifestReader::read_all(output).unwrap_or_default();
-            if std::path::Path::new(&output.file_prefix)
-                .parent()
-                .is_some_and(|path| path.is_dir())
-            {
-                self.observe_segments(task_id, output, &entries)?;
-            }
-            self.interrupt_open_segments(task_id)?;
+    pub(crate) fn recover_segments(&self, task_id: i64, output: &SegmentOutput) -> Result<()> {
+        // Missing/moved media must not prevent the application from starting.
+        let entries = ManifestReader::read_all(output).unwrap_or_default();
+        if std::path::Path::new(&output.file_prefix)
+            .parent()
+            .is_some_and(|path| path.is_dir())
+        {
+            self.observe_segments(task_id, output, &entries)?;
         }
-        self.conn.execute("UPDATE record_segments SET conversion_state = 'failed', conversion_error = '上次转换未正常完成，已保留文件，可重试转换' WHERE conversion_state IN ('queued', 'converting')", [])?;
-        Ok(())
+        self.interrupt_open_segments(task_id)
     }
 }
 
-fn read_segment(row: &rusqlite::Row<'_>) -> Result<RecordSegment> {
+pub(crate) fn read_segment(row: &rusqlite::Row<'_>, offset: usize) -> Result<RecordSegment> {
     Ok(RecordSegment {
-        id: row.get(0)?,
-        task_id: row.get(1)?,
-        segment_index: row.get(2)?,
-        file_path: row.get(3)?,
-        file_size: row.get(4)?,
-        start_time: row.get(5)?,
-        end_time: row.get(6)?,
-        status: row.get(7)?,
-        conversion_state: row.get(8)?,
-        conversion_error: row.get(9)?,
-        deleted: row.get(10)?,
+        id: row.get(offset)?,
+        task_id: row.get(offset + 1)?,
+        segment_index: row.get(offset + 2)?,
+        file_path: row.get(offset + 3)?,
+        file_size: row.get(offset + 4)?,
+        start_time: row.get(offset + 5)?,
+        end_time: row.get(offset + 6)?,
+        status: row.get(offset + 7)?,
+        conversion_state: row.get(offset + 8)?,
+        conversion_error: row.get(offset + 9)?,
+        deleted: row.get(offset + 10)?,
     })
 }
 
@@ -362,7 +346,15 @@ mod tests {
         assert_eq!(segments[2].status, "recording");
         db.delete_task(task).unwrap();
         assert!(db.get_segments(task).unwrap().is_empty());
-        assert!(db.get_segment_output(task).unwrap().is_none());
+        let outputs: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM segment_outputs WHERE task_id = ?1",
+                [task],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outputs, 0);
         assert!(Path::new(&output.path(1)).exists());
     }
 }

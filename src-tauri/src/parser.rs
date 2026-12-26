@@ -413,7 +413,7 @@ struct StreamUrl {
     live_core_sdk_data: Option<serde_json::Value>,
 }
 
-fn extract_room_id(url: &str) -> Result<String, ParseError> {
+pub(crate) fn extract_room_id(url: &str) -> Result<String, ParseError> {
     let url = url.trim();
 
     if url.contains("live.douyin.com") {
@@ -423,12 +423,10 @@ fn extract_room_id(url: &str) -> Result<String, ParseError> {
             .ok_or_else(|| ParseError::new("无法解析直播间链接"))?;
         let room_id = path
             .trim_start_matches('/')
-            .split('?')
+            .split(['?', '#', '/'])
             .next()
             .unwrap_or("")
-            .split('/')
-            .next()
-            .unwrap_or("");
+            .trim();
         if !room_id.is_empty() {
             return Ok(room_id.to_string());
         }

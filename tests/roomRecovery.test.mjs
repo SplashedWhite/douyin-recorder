@@ -13,17 +13,18 @@ function evaluate(source, dependencies) {
   return exports
 }
 
-async function fixture(recording, recordingWarnings = {}, conversionState) {
+async function fixture(recording, recordingWarnings = {}, conversionState, withDuplicate = false) {
   const source = readFileSync(new URL('../src/components/RoomList.vue', import.meta.url), 'utf8')
   const { descriptor } = parse(source)
   const script = compileScript(descriptor, { id: 'room-test' })
   const template = compileTemplate({ source: descriptor.template.content, filename: 'RoomList.vue', id: 'room-test', compilerOptions: { bindingMetadata: script.bindings } })
   assert.deepEqual(template.errors, [])
   const stopped = [], cancelled = [], started = []
-  const room = { id: 1, anchor_name: '主播', room_title: '直播', is_live: true, auto_monitor_mode: 'continuous', auto_record_enabled: true }
+  const room = { id: 1, platform: 'douyin', room_id: '123', anchor_name: '主播', room_title: '直播', is_live: true, auto_monitor_mode: 'continuous', auto_record_enabled: true }
   const previous = { id: 10, room_id: 1, status: conversionState ? 'completed' : 'finalizing', conversion_state: conversionState }
   const store = vue.reactive({
-    rooms: [room], tasks: [previous, ...(recording ? [{ id: 11, room_id: 1, status: 'recording' }] : [])],
+    rooms: withDuplicate ? [room, { ...room, id: 2 }] : [room],
+    tasks: [previous, ...(recording ? [{ id: 11, room_id: 1, status: 'recording' }] : [])],
     recoveries: conversionState ? {} : { 1: { recovery_id: 5, task_id: recording ? 11 : 10, phase: recording ? 'recording' : 'confirming', revision: 2 } },
     recordingWarnings, settings: {}, loading: false, isRefreshingAll: false,
     async cancelRecovery(id) { cancelled.push(id) },
@@ -48,8 +49,38 @@ async function fixture(recording, recordingWarnings = {}, conversionState) {
       return () => name === 'el-dialog' ? null : vue.h(name === 'el-button' ? 'button' : 'div', attrs, [slots.header?.(), slots.default?.()])
     } })
   }
-  return { html: (await renderToString(app)).replace(/<!--[\s\S]*?-->/g, ''), state, started, stopped, cancelled, room }
+  return { html: (await renderToString(app)).replace(/<!--[\s\S]*?-->/g, ''), state, started, stopped, cancelled, room, store }
 }
+
+test('enter during a pending add cannot submit twice or clear a new link', async () => {
+  const { state, store } = await fixture(false)
+  const added = []
+  store.addRoom = async url => {
+    store.loading = true
+    added.push(url)
+    await Promise.resolve()
+    store.loading = false
+  }
+  state.newUrl.value = '  https://live.douyin.com/123  '
+  const first = state.handleAdd()
+  const second = state.handleAdd()
+  state.newUrl.value = 'https://live.douyin.com/456'
+  await Promise.all([first, second])
+  assert.deepEqual(added, ['https://live.douyin.com/123'])
+  assert.equal(state.newUrl.value, 'https://live.douyin.com/456')
+})
+
+test('old duplicate cards show who monitors and preserve the active stop button', async () => {
+  const idle = await fixture(false, {}, 'converting', true)
+  assert.equal(idle.html.match(/历史重复项/g)?.length, 2)
+  assert.match(idle.html, /由卡片 #1 检测开播/)
+  const { html } = await fixture(true, {}, undefined, true)
+  const buttons = html.match(/<button[^>]*class="record-btn"[^>]*>/g)
+  assert.equal(buttons.length, 2)
+  assert.doesNotMatch(buttons[0], /disabled/)
+  assert.match(buttons[1], /disabled/)
+  assert.match(html, /卡片 #1 正在录制/)
+})
 
 test('queued and running MP4 conversions leave the record button enabled', async () => {
   for (const conversion of ['queued', 'converting']) {
