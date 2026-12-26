@@ -91,6 +91,17 @@ test('the settings panel drops the legacy browser cookie on save', async () => {
   assert.equal(saved[0].proxy, 'http://localhost:8080')
 })
 
+test('the recording proxy can be cleared without changing update notifications', async () => {
+  const { state, html, saved } = await settingsFixture({ proxy: 'http://127.0.0.1:7890', notify_updates: true })
+  assert.match(html, /抖音 HTTP 代理/)
+  assert.match(html, /留空直连/)
+  assert.match(html, /GitHub 更新检查始终跟随系统代理设置/)
+  state.form.proxy = ''
+  await state.onSave()
+  assert.equal(saved[0].proxy, '')
+  assert.equal(saved[0].notify_updates, true)
+})
+
 test('autostart save failure stays open without success feedback and can be retried', async () => {
   const { state, store, saved, errors, successes, visibility } =
     await settingsFixture({ launch_on_startup: false })

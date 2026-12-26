@@ -29,8 +29,16 @@ pub async fn check_for_update(
     current_version: &Version,
     settings: &AppSettings,
 ) -> Result<Option<UpdateInfo>, String> {
-    check_with_provider(settings, current_version, || async {
-        fetch_latest_release(settings, current_version).await
+    check_for_update_at(current_version, settings, GITHUB_LATEST_RELEASE_API).await
+}
+
+async fn check_for_update_at(
+    current_version: &Version,
+    settings: &AppSettings,
+    api_url: &str,
+) -> Result<Option<UpdateInfo>, String> {
+    check_with_provider(settings, current_version, || {
+        fetch_latest_release(current_version, api_url)
     })
     .await
 }
@@ -55,23 +63,19 @@ where
 }
 
 async fn fetch_latest_release(
-    settings: &AppSettings,
     current_version: &Version,
+    api_url: &str,
 ) -> Result<Option<GitHubRelease>, String> {
-    let mut client_builder = reqwest::Client::builder()
+    // GitHub uses reqwest's default system and environment proxy discovery,
+    // independently of the proxy for Douyin requests and recordings.
+    let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10));
-    if !settings.proxy.is_empty() {
-        let proxy = reqwest::Proxy::all(&settings.proxy)
-            .map_err(|error| format!("更新检查代理配置无效: {}", error))?;
-        client_builder = client_builder.proxy(proxy);
-    }
-    let client = client_builder
+        .timeout(Duration::from_secs(10))
         .build()
         .map_err(|error| format!("创建更新检查客户端失败: {}", error))?;
 
     let response = client
-        .get(GITHUB_LATEST_RELEASE_API)
+        .get(api_url)
         .header(
             reqwest::header::USER_AGENT,
             format!(
@@ -175,6 +179,55 @@ mod tests {
         let mut draft = release("v0.1.6");
         draft.draft = true;
         assert_eq!(evaluate_release(&current, &draft), None);
+    }
+
+    #[tokio::test]
+    async fn update_uses_environment_proxy() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        const CHILD: &str = "DOUYIN_TEST_UPDATE_PROXY";
+        const API: &str = "http://127.0.0.1:1/releases/latest";
+        if std::env::var_os(CHILD).is_some() {
+            let settings = AppSettings {
+                proxy: "http://127.0.0.1:2".into(),
+                ..Default::default()
+            };
+            let update = super::check_for_update_at(&Version::new(0, 1, 5), &settings, API)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(update.latest_version, "0.1.6");
+            return;
+        }
+
+        // Isolate environment changes from other HTTP tests in the same process.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "updater::tests::update_uses_environment_proxy"])
+            .env(CHILD, "1")
+            .env("http_proxy", &proxy)
+            .env("HTTP_PROXY", &proxy)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .kill_on_drop(true);
+        let mut child = child.spawn().unwrap();
+        let (socket, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(8), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        reader.read_line(&mut request).await.unwrap();
+        assert!(request.starts_with(&format!("GET {API} HTTP/")));
+        let body = r#"{"tag_name":"v0.1.6"}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        assert!(child.wait().await.unwrap().success());
     }
 
     #[tokio::test]

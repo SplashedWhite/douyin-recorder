@@ -51,6 +51,9 @@ pub fn save_settings(
             .launch_on_startup;
     }
     settings::validate_settings(&new_settings)?;
+    // Keep legacy configs readable so users can correct an invalid proxy in Settings.
+    new_settings.proxy = new_settings.proxy.trim().to_owned();
+    new_settings.recording_proxy()?;
     autostart::save_with_autostart(autostart, new_settings.launch_on_startup, || {
         settings::save_settings_at(&new_settings, settings_path)
     })?;
@@ -270,6 +273,29 @@ mod tests {
         let reloaded = settings::load_settings_from(&fixture.config).unwrap();
         assert_eq!(reloaded.db_path, migrated);
         assert_eq!(reloaded.quality, "SD2");
+    }
+
+    #[test]
+    fn legacy_invalid_proxy_can_be_corrected_without_silently_connecting_directly() {
+        let fixture = Fixture::new();
+        let manager = FakeAutostart::new(false);
+        let mut legacy = fixture.state.settings();
+        legacy.proxy = "socks5://user:secret@127.0.0.1:1080".into();
+        settings::save_settings_at(&legacy, &fixture.config).unwrap();
+        let mut edit = settings::load_settings_from(&fixture.config).unwrap();
+        assert!(edit.recording_proxy().is_err());
+        let error =
+            save_settings(&fixture.state, edit.clone(), &fixture.config, &manager).unwrap_err();
+        assert!(error.contains("HTTP 代理"));
+        assert!(!error.contains("secret"));
+        assert_eq!(manager.reads.get(), 0);
+        edit.proxy = " 127.0.0.1:7890 ".into();
+        let saved = save_settings(&fixture.state, edit, &fixture.config, &manager).unwrap();
+        assert_eq!(saved.proxy, "127.0.0.1:7890");
+        assert_eq!(
+            saved.recording_proxy().unwrap().unwrap().as_str(),
+            "http://127.0.0.1:7890/"
+        );
     }
 
     #[test]

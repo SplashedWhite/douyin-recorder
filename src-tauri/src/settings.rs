@@ -220,6 +220,37 @@ pub fn save_settings_at(settings: &AppSettings, path: &Path) -> Result<(), Strin
 }
 
 impl AppSettings {
+    // Both reqwest and FFmpeg must understand the same proxy. In particular,
+    // FFmpeg can silently ignore an unsupported scheme and connect directly.
+    pub fn recording_proxy(&self) -> Result<Option<reqwest::Url>, String> {
+        const INVALID: &str =
+            "请输入有效的 HTTP 代理地址（例如 http://127.0.0.1:7890），或留空直连";
+        let value = self.proxy.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        if value.contains(char::is_whitespace) || value.contains('\\') {
+            return Err(INVALID.into());
+        }
+        let url = if value.contains("://") {
+            reqwest::Url::parse(value)
+        } else {
+            // Keep accepting host:port from older settings.
+            reqwest::Url::parse(&format!("http://{value}"))
+        }
+        .map_err(|_| INVALID.to_string())?;
+        if url.scheme() != "http"
+            || !url.has_host()
+            || url.port() == Some(0)
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(INVALID.into());
+        }
+        Ok(Some(url))
+    }
+
     pub fn validate_ffmpeg(&self) -> Result<(), String> {
         for (label, value) in [
             ("网络读写超时", self.ffmpeg_rw_timeout_secs),

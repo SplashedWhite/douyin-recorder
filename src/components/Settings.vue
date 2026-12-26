@@ -32,8 +32,8 @@
 
       <div class="settings-section">
         <div class="section-header">
-          <span class="section-label">代理设置</span>
-          <span class="section-hint">留空则不使用代理</span>
+          <span class="section-label">抖音 HTTP 代理</span>
+          <span class="section-hint">留空直连，忽略系统代理</span>
         </div>
         <el-input
           v-model="form.proxy"
@@ -41,6 +41,9 @@
           clearable
           size="large"
         />
+        <div class="quality-note">
+          仅用于直播间查询、自动监控和录制。GitHub 更新检查始终跟随系统代理设置。
+        </div>
       </div>
 
       <div class="settings-section">

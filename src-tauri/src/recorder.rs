@@ -181,6 +181,28 @@ pub struct Recorder {
     logger: Option<Arc<crate::recording_log::RecordingLogger>>,
 }
 
+fn set_recording_proxy(cmd: &mut Command, proxy: Option<&reqwest::Url>) {
+    // Only change this child's environment. Inherited NO_PROXY must not
+    // bypass a proxy explicitly selected for recording.
+    for key in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+    ] {
+        cmd.env_remove(key);
+    }
+    if let Some(url) = proxy {
+        // FFmpeg also reads http_proxy for HTTPS streams.
+        cmd.env("http_proxy", url.as_str())
+            .env("https_proxy", url.as_str());
+    }
+}
+
 impl Recorder {
     pub fn new(ffmpeg_path: String) -> Self {
         Recorder {
@@ -255,6 +277,7 @@ impl Recorder {
             return Err("直播流地址为空，主播可能未开播".to_string());
         }
         settings.validate_ffmpeg()?;
+        let proxy = settings.recording_proxy()?;
 
         if self.is_active(task_id) {
             return Err("该录制任务已经在运行".to_string());
@@ -330,10 +353,7 @@ impl Recorder {
         #[cfg(windows)]
         cmd.as_std_mut().creation_flags(0x08000000); // CREATE_NO_WINDOW
 
-        if !settings.proxy.is_empty() {
-            cmd.env("http_proxy", &settings.proxy);
-            cmd.env("https_proxy", &settings.proxy);
-        }
+        set_recording_proxy(&mut cmd, proxy.as_ref());
 
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return Err("已到最长恢复时间，未启动新进程".into());
@@ -663,6 +683,56 @@ mod tests {
             request.push(socket.read_u8().await.unwrap());
         }
         String::from_utf8(request).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_obeys_recording_proxy_despite_inherited_proxy_and_bypass_rules() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let proxy = reqwest::Url::parse(&format!("http://{address}")).unwrap();
+        for (custom, stream, expected_http) in [
+            (
+                false,
+                format!("http://{address}/live.flv"),
+                Some("GET /live.flv "),
+            ),
+            (false, format!("https://{address}/live.flv"), None),
+            (
+                true,
+                "http://127.0.0.1:1/live.flv".into(),
+                Some("GET http://127.0.0.1:1/live.flv "),
+            ),
+            (
+                true,
+                "https://127.0.0.1:1/live.flv".into(),
+                Some("CONNECT 127.0.0.1:1 "),
+            ),
+        ] {
+            let mut cmd = Command::new(bundled_ffmpeg());
+            cmd.env("http_proxy", "http://127.0.0.1:1")
+                .env("HTTPS_PROXY", "http://127.0.0.1:1")
+                .env("ALL_PROXY", "http://127.0.0.1:1")
+                .env("NO_PROXY", if custom { "*" } else { "" })
+                .args(["-nostdin", "-i", &stream, "-f", "null", "-"])
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            cmd.as_std_mut().creation_flags(0x08000000);
+            super::set_recording_proxy(&mut cmd, custom.then_some(&proxy));
+            let mut child = cmd.spawn().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                if let Some(expected) = expected_http {
+                    let request = read_http_request(&mut socket).await;
+                    assert!(request.starts_with(expected), "{request}");
+                } else {
+                    // Direct HTTPS starts with a TLS handshake, not a CONNECT request.
+                    assert_eq!(socket.read_u8().await.unwrap(), 0x16);
+                }
+                child.kill().await.unwrap();
+            })
+            .await
+            .expect("FFmpeg must reach the chosen local endpoint");
+        }
     }
 
     #[tokio::test]

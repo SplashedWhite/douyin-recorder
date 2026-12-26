@@ -280,7 +280,7 @@ impl DouyinParser {
                         *cached = None;
                     }
                     if cached.as_ref().is_none_or(|current| {
-                        current.proxy != settings.proxy
+                        current.proxy != settings.proxy.trim()
                             || current.created_at.elapsed() >= SESSION_TTL
                     }) {
                         *cached = Some(Arc::new(build_session(settings, session_url).await?));
@@ -445,13 +445,14 @@ pub(crate) fn extract_room_id(url: &str) -> Result<String, ParseError> {
 
 fn build_client(settings: &AppSettings) -> Result<reqwest::Client, ParseError> {
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15));
 
-    if !settings.proxy.is_empty() {
-        let proxy = reqwest::Proxy::all(&settings.proxy)
-            .map_err(|error| ParseError::new(format!("代理配置无效: {}", error)))?;
-        builder = builder.proxy(proxy);
+    if let Some(url) = settings.recording_proxy().map_err(ParseError::new)? {
+        builder = builder.proxy(
+            reqwest::Proxy::all(url).map_err(|_| ParseError::new("抖音 HTTP 代理配置无效"))?,
+        );
     }
 
     builder
@@ -466,7 +467,7 @@ async fn build_session(
     let client = build_client(settings)?;
     let ttwid = get_ttwid(&client, session_url).await?;
     Ok(ClientSession {
-        proxy: settings.proxy.clone(),
+        proxy: settings.proxy.trim().to_owned(),
         client,
         ttwid,
         created_at: Instant::now(),
@@ -819,6 +820,47 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn switching_recording_proxy_rebuilds_the_session_and_routes_both_requests() {
+        use super::RequestSource;
+        let replies = [
+            mock_response(200, "{}", true),
+            mock_response(200, r#"{"data":{"data":[{"status":4}]}}"#, false),
+        ];
+        let (base, direct) = mock_server([replies.clone(), replies.clone()].concat()).await;
+        let (proxy, routed) = mock_server(replies.to_vec()).await;
+        let parser = super::DouyinParser::new();
+        for (address, source) in [
+            ("", RequestSource::ManualRefresh),
+            (proxy.as_str(), RequestSource::AutoCheck),
+            ("  ", RequestSource::RecordingRecovery),
+        ] {
+            let settings = super::AppSettings {
+                proxy: address.into(),
+                ..Default::default()
+            };
+            parser
+                .parse_with_endpoints(
+                    "https://live.douyin.com/123",
+                    &settings,
+                    source,
+                    &base,
+                    &format!("{base}/room"),
+                )
+                .await
+                .unwrap();
+        }
+        let direct = direct.await.unwrap();
+        assert_eq!(direct.len(), 4);
+        for [session, room] in direct.as_chunks::<2>().0 {
+            assert!(session.starts_with("GET / HTTP/"));
+            assert!(room.starts_with("GET /room?"));
+        }
+        let requests = routed.await.unwrap();
+        assert!(requests[0].starts_with(&format!("GET {base}/ HTTP/")));
+        assert!(requests[1].starts_with(&format!("GET {base}/room?")));
     }
 
     #[tokio::test]
