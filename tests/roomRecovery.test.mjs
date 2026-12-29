@@ -13,7 +13,7 @@ function evaluate(source, dependencies) {
   return exports
 }
 
-async function fixture(recording, recordingWarnings = {}, conversionState, withDuplicate = false) {
+async function fixture(recording, recordingWarnings = {}, conversionState, withDuplicate = false, overrides = {}) {
   const source = readFileSync(new URL('../src/components/RoomList.vue', import.meta.url), 'utf8')
   const { descriptor } = parse(source)
   const script = compileScript(descriptor, { id: 'room-test' })
@@ -27,6 +27,8 @@ async function fixture(recording, recordingWarnings = {}, conversionState, withD
     tasks: [previous, ...(recording ? [{ id: 11, room_id: 1, status: 'recording' }] : [])],
     recoveries: conversionState ? {} : { 1: { recovery_id: 5, task_id: recording ? 11 : 10, phase: recording ? 'recording' : 'confirming', revision: 2 } },
     recordingWarnings, settings: {}, loading: false, isRefreshingAll: false,
+    startingRoomIds: new Set(), unconfirmedRoomIds: new Set(), waitingToRetry: false,
+    ...overrides,
     async cancelRecovery(id) { cancelled.push(id) },
     async startRecord(id) { started.push(id) },
     async stopRecord(id) { stopped.push(id); return { status: 'completed' } },
@@ -51,6 +53,24 @@ async function fixture(recording, recordingWarnings = {}, conversionState, withD
   }
   return { html: (await renderToString(app)).replace(/<!--[\s\S]*?-->/g, ''), state, started, stopped, cancelled, room, store }
 }
+
+test('pending start disables recording and ignores a second click', async () => {
+  const { html, state, room, started } = await fixture(false, {}, 'idle', false, { startingRoomIds: new Set([1]) })
+  assert.match(html, /class="record-btn"[^>]*disabled[^>]*aria-busy="true"/)
+  assert.match(html, /获取中…/)
+  await state.toggleRecord(room)
+  assert.deepEqual(started, [])
+})
+
+test('an unconfirmed live room shows the previous result without a live indicator', async () => {
+  const { html, state, room } = await fixture(false, {}, 'idle', false, {
+    unconfirmedRoomIds: new Set([1]), rooms: [{ id: 1, room_id: '123', is_live: true }],
+  })
+  assert.match(html, /1 个待确认.*重试失败项/s)
+  assert.match(html, /待确认.*上次显示为直播中/s)
+  assert.doesNotMatch(html, /live-dot|room-status live|room-avatar live/)
+  assert.match(state.lastStatus({ ...room, last_live_check_at: '2026-12-28T23:45:00Z' }), /上次 .*:45.*直播中/)
+})
 
 test('enter during a pending add cannot submit twice or clear a new link', async () => {
   const { state, store } = await fixture(false)

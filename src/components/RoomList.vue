@@ -6,10 +6,15 @@
           <span class="title-text">监控房间</span>
           <span class="title-count" v-if="rooms.length">{{ rooms.length }}</span>
         </div>
+        <span v-if="unconfirmedCount" class="refresh-notice" role="status">
+          {{ unconfirmedCount }} 个待确认
+          <span v-if="isRefreshingAll">{{ waitingToRetry ? '稍后自动重试' : '正在刷新' }}</span>
+          <button v-else type="button" @click="refreshAllRooms(true)">重试失败项</button>
+        </span>
         <button
           type="button"
           class="icon-btn"
-          @click="refreshAllRooms"
+          @click="refreshAllRooms()"
           :disabled="isRefreshingAll"
           title="统一刷新"
           aria-label="统一刷新"
@@ -62,7 +67,7 @@
       <TransitionGroup name="room">
         <div v-for="room in rooms" :key="room.id" class="room-card">
           <!-- Avatar -->
-          <div class="room-avatar" :class="{ live: room.is_live }">
+          <div class="room-avatar" :class="{ live: room.is_live && !unconfirmedRoomIds.has(room.id) }">
             <img
               v-if="room.avatar_url"
               :src="room.avatar_url"
@@ -71,7 +76,7 @@
               @error="($event.target as HTMLImageElement).style.display = 'none'"
             />
             <span v-else class="avatar-fallback">{{ getInitial(room.anchor_name) }}</span>
-            <span v-if="room.is_live" class="live-dot"></span>
+            <span v-if="room.is_live && !unconfirmedRoomIds.has(room.id)" class="live-dot"></span>
           </div>
 
           <!-- Info -->
@@ -81,7 +86,12 @@
               历史重复项 · 房间 {{ room.room_id }} · 卡片 #{{ room.id }}
             </div>
             <div class="room-title">{{ room.room_title || '暂无标题' }}</div>
-            <div class="room-status" :class="{ live: room.is_live }">
+            <div v-if="unconfirmedRoomIds.has(room.id)" class="room-status unconfirmed">
+              <span class="status-dot"></span>
+              待确认
+              <span class="last-status">{{ lastStatus(room) }}</span>
+            </div>
+            <div v-else class="room-status" :class="{ live: room.is_live }">
               <span class="status-dot"></span>
               {{ room.is_live ? '直播中' : '未开播' }}
             </div>
@@ -130,12 +140,14 @@
               :type="isRecording(room.id) ? 'warning' : 'primary'"
               @click="toggleRecord(room)"
               class="record-btn"
-              :disabled="!isRecording(room.id) && (isFinalizing(room.id) || !!duplicateRooms.get(room.id)?.busyElsewhere)"
+              :disabled="startingRoomIds.has(room.id) || (!isRecording(room.id) && (isFinalizing(room.id) || !!duplicateRooms.get(room.id)?.busyElsewhere))"
+              :aria-busy="startingRoomIds.has(room.id)"
               :title="isRecording(room.id) && room.auto_monitor_mode === 'continuous' && room.auto_record_enabled ? '停止当前录制，同时关闭该房间的持续监控' : undefined"
             >
-              <el-icon v-if="isRecording(room.id)" class="btn-icon"><VideoPause /></el-icon>
+              <el-icon v-if="startingRoomIds.has(room.id)" class="btn-icon is-loading"><Refresh /></el-icon>
+              <el-icon v-else-if="isRecording(room.id)" class="btn-icon"><VideoPause /></el-icon>
               <el-icon v-else class="btn-icon"><VideoPlay /></el-icon>
-              {{ isRecording(room.id) ? '停止' : isFinalizing(room.id) ? '收尾中' : '录制' }}
+              {{ startingRoomIds.has(room.id) ? '获取中…' : isRecording(room.id) ? '停止' : isFinalizing(room.id) ? '收尾中' : '录制' }}
             </el-button>
             <button
               class="icon-btn"
@@ -220,7 +232,20 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import type { AutoMonitorMode, LiveRoom } from '../types'
 
 const store = useRecorderStore()
-const { rooms, tasks, recoveries, settings, loading, isRefreshingAll } = storeToRefs(store)
+const { rooms, tasks, recoveries, settings, loading, isRefreshingAll,
+  startingRoomIds, unconfirmedRoomIds, waitingToRetry } = storeToRefs(store)
+const unconfirmedCount = computed(() => rooms.value.filter(room =>
+  !room.auto_record_enabled && unconfirmedRoomIds.value.has(room.id)).length)
+
+function lastStatus(room: LiveRoom) {
+  const status = room.is_live ? '直播中' : '未开播'
+  if (!room.last_live_check_at) return `上次显示为${status}`
+  const time = new Date(room.last_live_check_at).toLocaleString('zh-CN', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    hour12: !settings.value.time_format_24h,
+  })
+  return `上次 ${time} · ${status}`
+}
 
 const newUrl = ref('')
 const refreshingIds = ref(new Set<number>())
@@ -364,6 +389,7 @@ async function saveAutoConfig() {
 }
 
 async function toggleRecord(room: LiveRoom) {
+  if (startingRoomIds.value.has(room.id)) return
   const activeTask = getActiveTask(room.id)
   if (activeTask) {
     try {
@@ -374,8 +400,7 @@ async function toggleRecord(room: LiveRoom) {
     }
   } else {
     try {
-      await store.startRecord(room.id)
-      ElMessage.success('开始录制')
+      if (await store.startRecord(room.id)) ElMessage.success('开始录制')
     } catch (e) {
       ElMessage.error(`录制失败: ${e}`)
     }
@@ -386,25 +411,29 @@ async function refreshRoom(room: LiveRoom) {
   if (isRefreshingAll.value || refreshingIds.value.has(room.id)) return
   refreshingIds.value.add(room.id)
   try {
-    await store.refreshRoom(room.id)
-    ElMessage.success('状态已刷新')
+    const updated = await store.refreshRoom(room.id)
+    if (updated) ElMessage.success('状态已刷新')
+    else ElMessage.info('房间状态已变化，本次刷新已跳过')
   } catch (e) {
-    ElMessage.error(`刷新失败: ${e}`)
+    const message = (e as { message?: string })?.message ?? String(e)
+    ElMessage.error(`刷新失败：${message}`)
   } finally {
     refreshingIds.value.delete(room.id)
   }
 }
 
-async function refreshAllRooms() {
+async function refreshAllRooms(failedOnly = false) {
   if (isRefreshingAll.value) return
   try {
-    const result = await store.refreshAllRooms()
+    const result = await store.refreshAllRooms(failedOnly)
     if (result.total === 0) {
       ElMessage.info('暂无房间，请先添加直播间。')
     } else if (result.eligible === 0) {
       ElMessage.info('所有房间均已开启自动录制，无需手动刷新。')
     } else if (result.failed > 0) {
-      ElMessage.warning(`刷新完成：成功 ${result.succeeded} 个，失败 ${result.failed} 个。`)
+      ElMessage.warning(`已刷新 ${result.succeeded} 个房间，${result.failed} 个仍待确认。`)
+    } else if (result.skipped) {
+      ElMessage.info(`已刷新 ${result.succeeded} 个房间，跳过 ${result.skipped} 个状态已变化的房间。`)
     } else {
       ElMessage.success(`已刷新 ${result.succeeded} 个房间。`)
     }
@@ -455,6 +484,27 @@ async function deleteRoom(room: LiveRoom) {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+}
+
+.refresh-notice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 6px 0 auto;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+
+.refresh-notice button {
+  border: 0;
+  background: transparent;
+  padding: 5px 0;
+  cursor: pointer;
+  font: inherit;
+  color: var(--color-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .card-title {
@@ -677,6 +727,15 @@ async function deleteRoom(room: LiveRoom) {
 
 .room-status.live {
   color: var(--color-success);
+}
+
+.room-status.unconfirmed {
+  color: #ad6100;
+  flex-wrap: wrap;
+}
+
+.last-status {
+  color: var(--color-text-secondary);
 }
 
 .status-dot {

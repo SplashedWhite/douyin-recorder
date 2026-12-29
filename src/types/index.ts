@@ -2,6 +2,7 @@ export type AutoMonitorMode = 'window' | 'continuous'
 
 export interface LiveRoom {
   id: number
+  snapshot_revision: number
   platform: string
   room_id: string
   anchor_name: string
@@ -10,6 +11,7 @@ export interface LiveRoom {
   cover_url: string
   avatar_url: string
   is_live: boolean
+  last_live_check_at: string | null
   created_at: string
   auto_record_enabled: boolean
   auto_monitor_mode: AutoMonitorMode
@@ -67,6 +69,7 @@ export interface RecordingQuality {
 
 export interface RecordTask {
   id: number
+  snapshot_revision: number
   room_id: number
   status: 'waiting' | 'recording' | 'finalizing' | 'completed' | 'interrupted' | 'failed'
   conversion_state: RecordSegment['conversion_state']

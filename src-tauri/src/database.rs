@@ -5,10 +5,19 @@ use crate::segments::SegmentOutput;
 use rusqlite::{Connection, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Assigned under the database lock, before a snapshot can be delayed in IPC.
+// Only snapshots within the current process compete, even across a DB migration.
+fn next_snapshot_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct LiveRoom {
     pub id: i64,
+    pub snapshot_revision: u64,
     pub platform: String,
     pub room_id: String,
     pub anchor_name: String,
@@ -17,6 +26,7 @@ pub struct LiveRoom {
     pub cover_url: String,
     pub avatar_url: String,
     pub is_live: bool,
+    pub last_live_check_at: Option<String>,
     pub created_at: String,
     pub auto_record_enabled: bool,
     pub auto_monitor_mode: AutoMonitorMode,
@@ -37,6 +47,7 @@ impl LiveRoom {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordTask {
     pub id: i64,
+    pub snapshot_revision: u64,
     pub room_id: i64,
     pub status: String,
     pub start_time: String,
@@ -234,6 +245,7 @@ impl Database {
             ("auto_record_error", "TEXT"),
             ("auto_record_revision", "INTEGER NOT NULL DEFAULT 0"),
             ("recording_folder", "TEXT"),
+            ("last_live_check_at", "TEXT"),
         ] {
             if !columns.iter().any(|column| column == name) {
                 self.conn.execute(
@@ -340,65 +352,51 @@ impl Database {
         ids.collect()
     }
 
+    const ROOM_SELECT: &'static str =
+        "SELECT id, platform, room_id, anchor_name, room_title, cover_url, avatar_url,
+                is_live, created_at, auto_record_enabled, auto_record_daily_time,
+                auto_record_until, last_schedule_trigger_date, auto_monitor_mode,
+                auto_record_retry_at, auto_record_error, auto_record_revision,
+                recording_folder, last_live_check_at FROM live_rooms";
+
+    fn read_room(row: &rusqlite::Row<'_>) -> Result<LiveRoom> {
+        Ok(LiveRoom {
+            snapshot_revision: next_snapshot_revision(),
+            id: row.get(0)?,
+            platform: row.get(1)?,
+            room_id: row.get(2)?,
+            anchor_name: row.get(3)?,
+            room_title: row.get(4)?,
+            cover_url: row.get(5)?,
+            avatar_url: row.get(6)?,
+            is_live: row.get(7)?,
+            created_at: row.get(8)?,
+            auto_record_enabled: row.get(9)?,
+            auto_record_daily_time: row.get(10)?,
+            auto_record_until: row.get(11)?,
+            last_schedule_trigger_date: row.get(12)?,
+            auto_monitor_mode: row.get(13)?,
+            auto_record_retry_at: row.get(14)?,
+            auto_record_error: row.get(15)?,
+            auto_record_revision: row.get(16)?,
+            recording_folder: row.get(17)?,
+            last_live_check_at: row.get(18)?,
+        })
+    }
+
     pub fn get_all_rooms(&self) -> Result<Vec<LiveRoom>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, platform, room_id, anchor_name, room_title, cover_url, avatar_url, is_live, created_at, auto_record_enabled, auto_record_daily_time, auto_record_until, last_schedule_trigger_date, auto_monitor_mode, auto_record_retry_at, auto_record_error, auto_record_revision, recording_folder FROM live_rooms ORDER BY id"
-        )?;
-
-        let rooms = stmt
-            .query_map([], |row| {
-                Ok(LiveRoom {
-                    id: row.get(0)?,
-                    platform: row.get(1)?,
-                    room_id: row.get(2)?,
-                    anchor_name: row.get(3)?,
-                    room_title: row.get(4)?,
-                    cover_url: row.get(5)?,
-                    avatar_url: row.get(6)?,
-                    is_live: row.get(7)?,
-                    created_at: row.get(8)?,
-                    auto_record_enabled: row.get(9)?,
-                    auto_record_daily_time: row.get(10)?,
-                    auto_record_until: row.get(11)?,
-                    last_schedule_trigger_date: row.get(12)?,
-                    auto_monitor_mode: row.get(13)?,
-                    auto_record_retry_at: row.get(14)?,
-                    auto_record_error: row.get(15)?,
-                    auto_record_revision: row.get(16)?,
-                    recording_folder: row.get(17)?,
-                })
-            })?
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(rooms)
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{} ORDER BY id", Self::ROOM_SELECT))?;
+        let rooms = stmt.query_map([], Self::read_room)?;
+        rooms.collect()
     }
 
     pub fn get_room(&self, id: i64) -> Result<LiveRoom> {
         self.conn.query_row(
-            "SELECT id, platform, room_id, anchor_name, room_title, cover_url, avatar_url, is_live, created_at, auto_record_enabled, auto_record_daily_time, auto_record_until, last_schedule_trigger_date, auto_monitor_mode, auto_record_retry_at, auto_record_error, auto_record_revision, recording_folder FROM live_rooms WHERE id = ?1",
+            &format!("{} WHERE id = ?1", Self::ROOM_SELECT),
             [id],
-            |row| {
-                Ok(LiveRoom {
-                    id: row.get(0)?,
-                    platform: row.get(1)?,
-                    room_id: row.get(2)?,
-                    anchor_name: row.get(3)?,
-                    room_title: row.get(4)?,
-                    cover_url: row.get(5)?,
-                    avatar_url: row.get(6)?,
-                    is_live: row.get(7)?,
-                    created_at: row.get(8)?,
-                    auto_record_enabled: row.get(9)?,
-                    auto_record_daily_time: row.get(10)?,
-                    auto_record_until: row.get(11)?,
-                    last_schedule_trigger_date: row.get(12)?,
-                    auto_monitor_mode: row.get(13)?,
-                    auto_record_retry_at: row.get(14)?,
-                    auto_record_error: row.get(15)?,
-                    auto_record_revision: row.get(16)?,
-                    recording_folder: row.get(17)?,
-                })
-            },
+            Self::read_room,
         )
     }
 
@@ -414,8 +412,8 @@ impl Database {
         is_live: bool,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO live_rooms (platform, room_id, anchor_name, room_title, cover_url, avatar_url, is_live) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            rusqlite::params![platform, room_id, anchor_name, room_title, cover_url, avatar_url, is_live],
+            "INSERT INTO live_rooms (platform, room_id, anchor_name, room_title, cover_url, avatar_url, is_live, last_live_check_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![platform, room_id, anchor_name, room_title, cover_url, avatar_url, is_live, chrono::Utc::now().to_rfc3339()],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -442,8 +440,8 @@ impl Database {
         is_live: bool,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE live_rooms SET anchor_name = ?1, room_title = ?2, cover_url = ?3, avatar_url = ?4, is_live = ?5 WHERE id = ?6",
-            rusqlite::params![anchor_name, room_title, cover_url, avatar_url, is_live, id],
+            "UPDATE live_rooms SET anchor_name = ?1, room_title = ?2, cover_url = ?3, avatar_url = ?4, is_live = ?5, last_live_check_at = ?7 WHERE id = ?6",
+            rusqlite::params![anchor_name, room_title, cover_url, avatar_url, is_live, id, chrono::Utc::now().to_rfc3339()],
         )?;
         Ok(())
     }
@@ -601,6 +599,7 @@ impl Database {
                 continue;
             }
             tasks.push(RecordTask {
+                snapshot_revision: next_snapshot_revision(),
                 id,
                 room_id: row.get(1)?,
                 status: row.get(2)?,
@@ -790,6 +789,31 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn live_check_time_survives_restart_and_automation_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("room.db");
+        let db = Database::new(&path).unwrap();
+        let id = db
+            .add_room_full("douyin", "123", "", "", "", "", true)
+            .unwrap();
+        let added = db.get_room(id).unwrap();
+        assert!(added.last_live_check_at.is_some());
+        db.update_room_live_status(id, "", "", "", "", false)
+            .unwrap();
+        let refreshed = db.get_room(id).unwrap();
+        assert!(refreshed.snapshot_revision > added.snapshot_revision);
+        assert!(!refreshed.is_live);
+        chrono::DateTime::parse_from_rfc3339(refreshed.last_live_check_at.as_deref().unwrap())
+            .unwrap();
+        db.set_room_auto_record(id, true, None).unwrap();
+        drop(db);
+        let db = Database::new(&path).unwrap();
+        let loaded = db.get_all_rooms().unwrap().remove(0);
+        assert_eq!(loaded.last_live_check_at, refreshed.last_live_check_at);
+        assert!(loaded.snapshot_revision > refreshed.snapshot_revision);
+    }
+
+    #[test]
     fn history_query_count_is_independent_of_task_count() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SELECTS: AtomicUsize = AtomicUsize::new(0);
@@ -901,7 +925,9 @@ mod tests {
         assert_eq!(tasks[2].file_path.as_deref(), Some("first.flv"));
         assert_eq!(tasks[2].conversion_error.as_deref(), Some("保留原文件"));
         for task in tasks {
-            let one = db.get_task(task.id).unwrap();
+            let mut one = db.get_task(task.id).unwrap();
+            assert!(one.snapshot_revision > task.snapshot_revision);
+            one.snapshot_revision = task.snapshot_revision;
             assert_eq!(
                 serde_json::to_value(one).unwrap(),
                 serde_json::to_value(task).unwrap()
@@ -1110,6 +1136,7 @@ mod tests {
 
         let db = Database::new(&db_path).expect("migrate legacy database");
         let room = db.get_room(1).expect("read migrated room");
+        assert_eq!(room.last_live_check_at, None);
         assert_eq!(room.recording_folder, None);
         assert_eq!(room.anchor_name, "legacy-anchor");
         assert!(!room.auto_record_enabled);

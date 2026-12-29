@@ -18,6 +18,8 @@ use quality::{StreamQuality, StreamUrl};
 
 const DOUYIN_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const SESSION_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const REFRESH_SESSION_BACKOFF: Duration = Duration::from_secs(2);
+const REFRESH_LIMIT_BACKOFF: Duration = Duration::from_secs(5);
 pub const AUTO_CHECK_CONCURRENCY: usize = 2;
 const DOUYIN_SESSION_REJECTED_STATUS: u16 = 444;
 const SESSION_URL: &str = "https://live.douyin.com";
@@ -79,6 +81,7 @@ pub struct ParseError {
     message: String,
     rate_limited: bool,
     authentication_failed: bool,
+    session_unavailable: bool,
 }
 
 impl ParseError {
@@ -87,12 +90,14 @@ impl ParseError {
             message: message.into(),
             rate_limited: false,
             authentication_failed: false,
+            session_unavailable: false,
         }
     }
 
     fn http(status: reqwest::StatusCode) -> Self {
         let session_rejected = status.as_u16() == DOUYIN_SESSION_REJECTED_STATUS;
         Self {
+            session_unavailable: false,
             message: if session_rejected {
                 "抖音 API 拒绝了当前会话: HTTP 444".to_string()
             } else {
@@ -114,6 +119,16 @@ impl ParseError {
     pub fn is_authentication_failed(&self) -> bool {
         self.authentication_failed
     }
+
+    pub fn refresh_backoff(&self) -> Duration {
+        if self.rate_limited || self.authentication_failed {
+            REFRESH_LIMIT_BACKOFF
+        } else if self.session_unavailable {
+            REFRESH_SESSION_BACKOFF
+        } else {
+            Duration::ZERO
+        }
+    }
 }
 
 impl Display for ParseError {
@@ -134,6 +149,9 @@ struct ClientSession {
 
 pub struct DouyinParser {
     session: Mutex<Option<Arc<ClientSession>>>,
+    // Only manual room refreshes share a failed initialization. A recording
+    // request can still obtain a working session during the cooldown.
+    refresh_failure: Mutex<Option<(String, tokio::time::Instant, ParseError)>>,
     // Serialize optional quality checks independently of regular room requests.
     quality_cooldown: Mutex<Option<tokio::time::Instant>>,
     auto_slots: Semaphore,
@@ -148,6 +166,7 @@ impl DouyinParser {
     pub fn new() -> Self {
         Self {
             session: Mutex::new(None),
+            refresh_failure: Mutex::new(None),
             quality_cooldown: Mutex::new(None),
             auto_slots: Semaphore::new(AUTO_CHECK_CONCURRENCY),
             manual_slots: Semaphore::new(2),
@@ -270,9 +289,13 @@ impl DouyinParser {
                             None if rejected.is_some() => "鉴权刷新",
                             None => "新建会话",
                         };
-                        *cached = Some(Arc::new(
-                            build_session(settings, session_url, &mut trace).await?,
-                        ));
+                        let session = if matches!(source, RequestSource::ManualRefresh) {
+                            self.build_refresh_session(settings, session_url, &mut trace)
+                                .await?
+                        } else {
+                            build_session(settings, session_url, &mut trace).await?
+                        };
+                        *cached = Some(Arc::new(session));
                     }
                     cached.as_ref().expect("session initialized").clone()
                 };
@@ -352,6 +375,33 @@ impl DouyinParser {
         }
 
         Err(ParseError::new("抖音登录会话刷新后仍然无效"))
+    }
+
+    // Called under the existing session lock, only when no usable session exists.
+    async fn build_refresh_session(
+        &self,
+        settings: &AppSettings,
+        session_url: &str,
+        trace: &mut ApiTrace,
+    ) -> Result<ClientSession, ParseError> {
+        let proxy = settings.proxy.trim();
+        let mut failure = self.refresh_failure.lock().await;
+        if let Some((key, until, error)) = failure.as_ref() {
+            if key == proxy && tokio::time::Instant::now() < *until {
+                trace.stage = "session_cooldown";
+                trace.session_source = "等待会话重试";
+                return Err(error.clone());
+            }
+        }
+        *failure = None;
+        build_session(settings, session_url, trace)
+            .await
+            .map_err(|mut error| {
+                error.session_unavailable = true;
+                let until = tokio::time::Instant::now() + error.refresh_backoff();
+                *failure = Some((proxy.to_owned(), until, error.clone()));
+                error
+            })
     }
 }
 
@@ -800,6 +850,86 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn manual_refreshes_share_a_failed_session_but_recording_can_still_start() {
+        let (base, server) = mock_server(vec![
+            mock_response(444, "", false),
+            mock_response(200, "", true),
+            mock_response(200, r#"{"data":{"data":[{"status":4}]}}"#, false),
+            mock_response(200, r#"{"data":{"data":[{"status":4}]}}"#, false),
+        ])
+        .await;
+        let mut parser = super::DouyinParser::new();
+        parser.test_endpoints = Some((base.clone(), format!("{base}/room")));
+        let parser = std::sync::Arc::new(parser);
+        let mut jobs = tokio::task::JoinSet::new();
+        for id in 100..121 {
+            let parser = parser.clone();
+            jobs.spawn(async move {
+                parser
+                    .parse_douyin_url(
+                        &format!("https://live.douyin.com/{id}"),
+                        &Default::default(),
+                        super::RequestSource::ManualRefresh,
+                    )
+                    .await
+                    .unwrap_err()
+            });
+        }
+        while let Some(result) = jobs.join_next().await {
+            let error = result.unwrap();
+            assert!(error.is_rate_limited());
+            assert_eq!(error.refresh_backoff(), super::REFRESH_LIMIT_BACKOFF);
+        }
+        for source in [
+            super::RequestSource::ManualStart,
+            super::RequestSource::ManualRefresh,
+        ] {
+            parser
+                .parse_douyin_url("https://live.douyin.com/123", &Default::default(), source)
+                .await
+                .unwrap();
+        }
+        let requests = server.await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.starts_with("GET / HTTP/"))
+                .count(),
+            2
+        );
+        assert!(requests[2..].iter().all(|r| r.starts_with("GET /room?")));
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_can_initialize_again_after_the_backoff() {
+        let (base, server) = mock_server(vec![
+            mock_response(200, "", false),
+            mock_response(200, "", true),
+            mock_response(200, r#"{"data":{"data":[{"status":4}]}}"#, false),
+        ])
+        .await;
+        let mut parser = super::DouyinParser::new();
+        parser.test_endpoints = Some((base.clone(), format!("{base}/room")));
+        let settings = Default::default();
+        let refresh = || {
+            parser.parse_douyin_url(
+                "https://live.douyin.com/123",
+                &settings,
+                super::RequestSource::ManualRefresh,
+            )
+        };
+        assert_eq!(
+            refresh().await.unwrap_err().refresh_backoff(),
+            super::REFRESH_SESSION_BACKOFF
+        );
+        tokio::time::pause();
+        tokio::time::advance(super::REFRESH_SESSION_BACKOFF).await;
+        tokio::time::resume();
+        assert!(!refresh().await.unwrap().is_live);
+        assert_eq!(server.await.unwrap().len(), 3);
     }
 
     #[tokio::test]

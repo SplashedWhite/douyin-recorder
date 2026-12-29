@@ -22,6 +22,7 @@ interface RoomRefreshResult {
   eligible: number
   succeeded: number
   failed: number
+  skipped: number
 }
 
 interface RecordingHealthChanged {
@@ -37,6 +38,9 @@ export const useRecorderStore = defineStore('recorder', () => {
   const recordingWarnings = ref<Record<number, string>>({})
   const loading = ref(false)
   const isRefreshingAll = ref(false)
+  const waitingToRetry = ref(false)
+  const unconfirmedRoomIds = ref(new Set<number>())
+  const startingRoomIds = ref(new Set<number>())
   const availableUpdate = ref<UpdateInfo | null>(null)
   const settings = ref<AppSettings>({
     close_behavior: 'exit',
@@ -76,28 +80,52 @@ export const useRecorderStore = defineStore('recorder', () => {
   let unlistenRecovery: UnlistenFn | null = null
   let unlistenAutoRecordingStatus: UnlistenFn | null = null
   let refreshAllPromise: Promise<RoomRefreshResult> | null = null
+  const refreshes = new Map<number, Promise<LiveRoom | null>>()
+  // SQLite AUTOINCREMENT IDs are never reused. Ignore even late events for
+  // rows explicitly removed during this session, including cascade deletes.
+  const deletedRooms = new Set<number>()
+  const deletedTasks = new Set<number>()
+
+  function taskDeleted(task: RecordTask) {
+    return deletedTasks.has(task.id) || deletedRooms.has(task.room_id)
+  }
+
+  function mergeTask(current: RecordTask | undefined, incoming: RecordTask) {
+    if (current && current.snapshot_revision > incoming.snapshot_revision) {
+      current.recording_quality ??= incoming.recording_quality
+      return current
+    }
+    if (incoming.status !== 'recording') delete recordingWarnings.value[incoming.id]
+    incoming.recording_quality ??= current?.recording_quality ?? null
+    return incoming
+  }
 
   function upsertTask(task: RecordTask) {
-    if (task.status !== 'recording') delete recordingWarnings.value[task.id]
+    if (taskDeleted(task)) return false
     const index = tasks.value.findIndex(item => item.id === task.id)
     if (index === -1) {
       tasks.value.unshift(task)
     } else {
-      // A fast FFmpeg process can publish its output before start_record
-      // returns. Older snapshots must not erase this immutable measurement.
-      task.recording_quality ??= tasks.value[index].recording_quality
-      tasks.value[index] = task
+      const merged = mergeTask(tasks.value[index], task)
+      if (merged !== task) return false
+      tasks.value[index] = merged
     }
+    return true
   }
 
   function upsertRoom(room: LiveRoom) {
+    if (deletedRooms.has(room.id)) return false
     const index = rooms.value.findIndex(item => item.id === room.id)
     if (index === -1) {
       rooms.value.push(room)
-    } else if (room.auto_record_revision >= rooms.value[index].auto_record_revision) {
-      // A command response may arrive after a newer background event.
+    } else {
+      const current = rooms.value[index]
+      if (current.snapshot_revision > room.snapshot_revision ||
+          current.auto_record_revision > room.auto_record_revision) return false
+      if (room.last_live_check_at !== current.last_live_check_at) unconfirmedRoomIds.value.delete(room.id)
       rooms.value[index] = room
     }
+    return true
   }
 
   async function listenRecordingEvents() {
@@ -135,6 +163,7 @@ export const useRecorderStore = defineStore('recorder', () => {
     }
     if (!unlistenRecordingStatus) {
       unlistenRecordingStatus = await listen<RecordingStatusChanged>('recording-status-changed', ({ payload }) => {
+        if (taskDeleted(payload.task)) return
         if (payload.reason === 'quality_detected') {
           const task = payload.task
           const current = tasks.value.find(item => item.id === task.id)
@@ -150,9 +179,9 @@ export const useRecorderStore = defineStore('recorder', () => {
           if (warning) ElMessage.warning(warning)
           return
         }
-        upsertTask(payload.task)
+        const accepted = upsertTask(payload.task)
         if (payload.room) upsertRoom(payload.room)
-        if (!payload.message) return
+        if (!accepted || !payload.message) return
 
         if (payload.reason === 'stream_ended' || payload.reason === 'auto_started') {
           ElMessage.success(payload.message)
@@ -167,8 +196,7 @@ export const useRecorderStore = defineStore('recorder', () => {
     }
     if (!unlistenAutoRecordingStatus) {
       unlistenAutoRecordingStatus = await listen<RoomAutoRecordingChanged>('room-auto-recording-changed', ({ payload }) => {
-        upsertRoom(payload.room)
-        if (!payload.message) return
+        if (!upsertRoom(payload.room) || !payload.message) return
 
         if (['enabled', 'scheduled', 'schedule_triggered', 'configured'].includes(payload.reason)) {
           ElMessage.success(payload.message)
@@ -196,9 +224,10 @@ export const useRecorderStore = defineStore('recorder', () => {
 
   async function loadRooms() {
     try {
+      const before = new Set(rooms.value)
       const result = await invoke<LiveRoom[]>('get_rooms')
       const ids = new Set((result || []).map(room => room.id))
-      rooms.value = rooms.value.filter(room => ids.has(room.id))
+      rooms.value = rooms.value.filter(room => ids.has(room.id) || !before.has(room))
       for (const room of result || []) upsertRoom(room)
     } catch (e) {
       console.error('加载房间失败:', e)
@@ -208,9 +237,7 @@ export const useRecorderStore = defineStore('recorder', () => {
   async function addRoom(url: string) {
     loading.value = true
     try {
-      console.log('调用 add_room, url:', url)
       const room = await invoke<LiveRoom>('add_room', { url })
-      console.log('返回结果:', room)
       upsertRoom(room)
     } catch (e) {
       console.error('添加房间失败:', e)
@@ -220,40 +247,83 @@ export const useRecorderStore = defineStore('recorder', () => {
     }
   }
 
-  async function refreshRoom(roomId: number): Promise<LiveRoom> {
-    try {
-      const updated = await invoke<LiveRoom>('refresh_room', { roomId })
-      upsertRoom(updated)
-      return updated
-    } catch (e) {
-      console.error('刷新房间失败:', e)
-      throw e
-    }
+  function refreshRoom(roomId: number): Promise<LiveRoom | null> {
+    const pending = refreshes.get(roomId)
+    if (pending) return pending
+    const checkedAt = rooms.value.find(room => room.id === roomId)?.last_live_check_at
+    const request = invoke<LiveRoom>('refresh_room', { roomId })
+      .then(updated => {
+        // A competing monitor change or recovery can cause the backend to
+        // return the previous row without applying the network result.
+        return upsertRoom(updated) && updated.last_live_check_at !== checkedAt ? updated : null
+      })
+      .catch(error => {
+        const current = rooms.value.find(room => room.id === roomId)
+        if (current && current.last_live_check_at === checkedAt) unconfirmedRoomIds.value.add(roomId)
+        throw error
+      })
+      .finally(() => refreshes.delete(roomId))
+    refreshes.set(roomId, request)
+    return request
   }
 
-  function refreshAllRooms(): Promise<RoomRefreshResult> {
-    if (refreshAllPromise) return refreshAllPromise
-
-    const total = rooms.value.length
-    const roomIds = rooms.value
-      .filter(room => !room.auto_record_enabled)
-      .map(room => room.id)
-    const eligible = roomIds.length
-    if (eligible === 0) {
-      return Promise.resolve({ total, eligible, succeeded: 0, failed: 0 })
+  async function runRefreshBatch(selected: LiveRoom[], total: number): Promise<RoomRefreshResult> {
+    const pending = new Map(selected.map(room => [room.id, room.last_live_check_at]))
+    let succeeded = 0
+    const stillEligible = (id: number) => {
+      const room = rooms.value.find(item => item.id === id)
+      return room && !room.auto_record_enabled && room.last_live_check_at === pending.get(id)
     }
 
-    isRefreshingAll.value = true
-    refreshAllPromise = Promise.allSettled(roomIds.map(roomId => refreshRoom(roomId)))
-      .then(results => {
-        const failed = results.filter(result => result.status === 'rejected').length
-        if (failed > 0) {
-          console.warn(`批量刷新完成，${failed} 个房间刷新失败`)
+    // Match the two manual slots in the parser. Do not enqueue the whole list
+    // in IPC: a shared failure must pause dispatch, including on startup.
+    for (let pass = 0; pass < 2; pass++) {
+      const queue = pending.keys()
+      let pauseMs = 0
+      async function worker() {
+        while (!pauseMs) {
+          const next = queue.next()
+          if (next.done) return
+          const id = next.value
+          if (!stillEligible(id)) {
+            pending.delete(id)
+            continue
+          }
+          try {
+            const updated = await refreshRoom(id)
+            pending.delete(id)
+            if (updated) succeeded++
+          } catch (error) {
+            const failure = error as { pause_batch_ms?: number }
+            pauseMs = Math.max(pauseMs, failure?.pause_batch_ms ?? 0)
+          }
         }
-        return { total, eligible, succeeded: eligible - failed, failed }
-      })
+      }
+      await Promise.all([worker(), worker()])
+      for (const id of pending.keys()) {
+        if (stillEligible(id)) unconfirmedRoomIds.value.add(id)
+        else pending.delete(id)
+      }
+      if (pass || !pending.size) break
+      waitingToRetry.value = true
+      await new Promise(resolve => setTimeout(resolve, pauseMs || 2000))
+      waitingToRetry.value = false
+    }
+
+    const eligible = selected.length
+    const failed = pending.size
+    return { total, eligible, succeeded, failed, skipped: eligible - succeeded - failed }
+  }
+
+  function refreshAllRooms(failedOnly = false): Promise<RoomRefreshResult> {
+    if (refreshAllPromise) return refreshAllPromise
+    const selected = rooms.value.filter(room =>
+      !room.auto_record_enabled && (!failedOnly || unconfirmedRoomIds.value.has(room.id)))
+    isRefreshingAll.value = true
+    refreshAllPromise = runRefreshBatch(selected, rooms.value.length)
       .finally(() => {
         refreshAllPromise = null
+        waitingToRetry.value = false
         isRefreshingAll.value = false
       })
     return refreshAllPromise
@@ -280,6 +350,8 @@ export const useRecorderStore = defineStore('recorder', () => {
   async function deleteRoom(id: number, cascade = false) {
     try {
       await invoke('delete_room', { id, cascade })
+      deletedRooms.add(id)
+      unconfirmedRoomIds.value.delete(id)
       rooms.value = rooms.value.filter(r => r.id !== id)
       if (cascade) {
         tasks.value = tasks.value.filter(t => t.room_id !== id)
@@ -301,24 +373,35 @@ export const useRecorderStore = defineStore('recorder', () => {
 
   async function loadTasks() {
     try {
+      const before = new Set(tasks.value)
       const result = await invoke<RecordTask[]>('get_tasks')
-      const current = new Map(tasks.value.map(task => [task.id, task.recording_quality]))
-      tasks.value = (result || []).map(task => ({
-        ...task, recording_quality: task.recording_quality ?? current.get(task.id) ?? null,
-      }))
+      const current = new Map(tasks.value.map(task => [task.id, task]))
+      const rows = (result || []).filter(task => !taskDeleted(task)).map(task => {
+        const merged = mergeTask(current.get(task.id), task)
+        current.delete(task.id)
+        return merged
+      })
+      // A list read can predate an automatic start or segment event. Keep
+      // rows added/replaced during the request even if missing from the reply.
+      tasks.value = [...Array.from(current.values()).filter(task => !before.has(task)), ...rows]
     } catch (e) {
       console.error('加载任务失败:', e)
     }
   }
 
   async function startRecord(roomId: number) {
+    if (startingRoomIds.value.has(roomId) || deletedRooms.has(roomId)) return false
+    startingRoomIds.value.add(roomId)
     try {
       const task = await invoke<RecordTask>('start_record', { roomId })
       upsertTask(task)
+      return tasks.value.some(item => item.id === task.id && item.status === 'recording')
     } catch (e) {
       console.error('开始录制失败:', e)
       await loadTasks()
       throw e
+    } finally {
+      startingRoomIds.value.delete(roomId)
     }
   }
 
@@ -336,6 +419,8 @@ export const useRecorderStore = defineStore('recorder', () => {
   async function deleteTask(id: number) {
     try {
       await invoke('delete_task', { id })
+      deletedTasks.add(id)
+      delete recordingWarnings.value[id]
       tasks.value = tasks.value.filter(t => t.id !== id)
     } catch (e) {
       console.error('删除任务失败:', e)
@@ -417,6 +502,7 @@ export const useRecorderStore = defineStore('recorder', () => {
 
   return {
     rooms, tasks, recoveries, recordingWarnings, cancelRecovery, loading, isRefreshingAll, settings, availableUpdate,
+    startingRoomIds, unconfirmedRoomIds, waitingToRetry,
     listenRecordingEvents, stopListeningRecordingEvents,
     loadRooms, addRoom, refreshRoom, refreshAllRooms, setRoomAutoRecord, setRoomAutoSchedule, setRoomAutoConfig,
     deleteRoom, getRoomTaskCount,

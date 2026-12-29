@@ -412,6 +412,24 @@ fn sanitize_value(value: &mut Value) {
     }
 }
 
+const API_CREDENTIAL_KEYS: &[&str] = &[
+    "ttwid",
+    "sessionid",
+    "sessionid_ss",
+    "sid_tt",
+    "sid_guard",
+    "sig",
+    "sign",
+    "sign_key",
+    "a_bogus",
+    "x-bogus",
+    "x_bogus",
+    "auth",
+    "auth_key",
+    "access_key",
+    "api_key",
+];
+
 // API diagnostics preserve full strings and nested JSON, unlike compact recorder errors.
 fn sanitize_api_value(value: &mut Value) {
     sanitize_api_value_at(value, 0);
@@ -442,23 +460,7 @@ fn sanitize_api_value_at(value: &mut Value, depth: usize) {
         Value::Object(fields) => {
             for (key, value) in fields {
                 if sensitive_key(key)
-                    || matches!(
-                        key.to_ascii_lowercase().as_str(),
-                        "ttwid"
-                            | "sessionid"
-                            | "sessionid_ss"
-                            | "sid_tt"
-                            | "sid_guard"
-                            | "sign"
-                            | "sign_key"
-                            | "a_bogus"
-                            | "x-bogus"
-                            | "x_bogus"
-                            | "auth"
-                            | "auth_key"
-                            | "access_key"
-                            | "api_key"
-                    )
+                    || API_CREDENTIAL_KEYS.contains(&key.to_ascii_lowercase().as_str())
                 {
                     *value = Value::String("[已隐藏]".into());
                 } else {
@@ -491,43 +493,29 @@ fn sanitize_text(text: &str) -> String {
 
 fn sanitize_api_line(line: &str) -> String {
     // Non-JSON responses can contain session credentials as plain text too.
+    let line = sanitize_line(line);
     let lower = line.to_ascii_lowercase();
-    let cut = [
-        "ttwid",
-        "sessionid",
-        "sessionid_ss",
-        "sid_tt",
-        "sid_guard",
-        "sign",
-        "sign_key",
-        "a_bogus",
-        "x-bogus",
-        "x_bogus",
-        "auth",
-        "auth_key",
-        "access_key",
-        "api_key",
-    ]
-    .iter()
-    .flat_map(|needle| lower.match_indices(needle))
-    .filter_map(|(index, needle)| {
-        // These short names must be whole keys, not the end of words like "design".
-        if index > 0
-            && lower[..index]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return None;
-        }
-        let suffix = lower[index + needle.len()..]
-            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'));
-        (suffix.starts_with(':') || suffix.starts_with('=')).then_some(index)
-    })
-    .min();
+    let cut = API_CREDENTIAL_KEYS
+        .iter()
+        .flat_map(|needle| lower.match_indices(needle))
+        .filter_map(|(index, needle)| {
+            // These short names must be whole keys, not the end of words like "design".
+            if index > 0
+                && lower[..index]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return None;
+            }
+            let suffix = lower[index + needle.len()..]
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'));
+            (suffix.starts_with(':') || suffix.starts_with('=')).then_some(index)
+        })
+        .min();
     match cut {
-        Some(index) => format!("{}[认证信息已隐藏]", sanitize_line(&line[..index])),
-        None => sanitize_line(line),
+        Some(index) => format!("{}[认证信息已隐藏]", &line[..index]),
+        None => line,
     }
 }
 
@@ -559,21 +547,34 @@ fn sanitize_line(line: &str) -> String {
     };
     let mut result = String::new();
     let mut rest = line;
-    while let Some(marker) = rest.find("://") {
-        let start = rest[..marker]
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
-            .map_or(0, |index| {
-                index + rest[index..].chars().next().unwrap().len_utf8()
-            });
-        let end = rest[marker + 3..]
+    while let Some(marker) = rest.find("//") {
+        // Alternate CDN links can omit the scheme. Never copy their path,
+        // user info, query or fragment into the ordinary logs.
+        let scheme = rest[..marker].strip_suffix(':');
+        let start = scheme.map_or(marker, |prefix| {
+            prefix
+                .trim_end_matches(|c: char| {
+                    c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+                })
+                .len()
+        });
+        let end = rest[marker + 2..]
             .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>'))
-            .map_or(rest.len(), |index| marker + 3 + index);
+            .map_or(rest.len(), |index| marker + 2 + index);
         result.push_str(&rest[..start]);
         // Retain only scheme and host. Even URL paths can contain signed credentials.
-        match reqwest::Url::parse(&rest[start..end]) {
+        let parsed = if scheme.is_some() {
+            reqwest::Url::parse(&rest[start..end])
+        } else {
+            reqwest::Url::parse(&format!("https:{}", &rest[start..end]))
+        };
+        match parsed {
             Ok(url) if url.host_str().is_some() => {
-                result.push_str(url.scheme());
-                result.push_str("://");
+                if scheme.is_some() {
+                    result.push_str(url.scheme());
+                    result.push(':');
+                }
+                result.push_str("//");
                 result.push_str(url.host_str().unwrap());
                 result.push_str("/[链接已隐藏]");
             }
@@ -934,6 +935,38 @@ mod tests {
         let streams: Value = serde_json::from_str(nested["stream_data"].as_str().unwrap()).unwrap();
         assert_eq!(streams["codec"], "h264");
         assert_eq!(streams["url"], "https://cdn.test/[链接已隐藏]");
+    }
+
+    #[test]
+    fn ordinary_logs_hide_scheme_relative_urls_and_short_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let logger = RecordingLogger::new(dir.path().into());
+        logger.api.configure(true, MIB, 4);
+        let url = "//user:private-pass@cdn.example/private-path/video.flv?sig=private-query#private-fragment";
+        let nested = json!({"backup": [url, "//cdn.example/private-file?other=private-id"]});
+        logger.write_api(json!({"response": {
+            "stream_data": nested.to_string(), "Sig": "private-field", "design": "保留",
+            "plain": "SIG = private-text", "link": "//cdn.example/video.flv?sig=sample-key-04"
+        }}));
+        logger.write(
+            "WARN",
+            "error",
+            None,
+            None,
+            json!({"error": format!("地址 {url} 结束")}),
+        );
+        for path in [logger.api.path(0), logger.recording.path(0)] {
+            let text = fs::read_to_string(path).unwrap();
+            assert!(!text.contains("private-") && !text.contains("sample-key-04"));
+            assert!(text.contains("//cdn.example/[链接已隐藏]"));
+        }
+        let line = fs::read_to_string(logger.api.path(0)).unwrap();
+        let record: Value = serde_json::from_str(&line).unwrap();
+        let response = &record["response"];
+        assert_eq!(response["design"], "保留");
+        let embedded: Value =
+            serde_json::from_str(response["stream_data"].as_str().unwrap()).unwrap();
+        assert_eq!(embedded["backup"][1], "//cdn.example/[链接已隐藏]");
     }
 
     #[test]

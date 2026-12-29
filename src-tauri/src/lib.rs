@@ -280,7 +280,25 @@ fn apply_live_info_in_db(db: &Database, room_id: i64, info: &LiveInfo) -> Result
     db.get_room(room_id).map_err(|e| e.to_string())
 }
 
-async fn refresh_room_internal(state: &AppState, room_id: i64) -> Result<LiveRoom, String> {
+#[derive(Debug, Serialize)]
+struct RefreshRoomError {
+    message: String,
+    pause_batch_ms: u64,
+}
+
+impl From<String> for RefreshRoomError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            pause_batch_ms: 0,
+        }
+    }
+}
+
+async fn refresh_room_internal(
+    state: &AppState,
+    room_id: i64,
+) -> Result<LiveRoom, RefreshRoomError> {
     let snapshot = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         db.get_room(room_id).map_err(|e| e.to_string())?
@@ -291,17 +309,21 @@ async fn refresh_room_internal(state: &AppState, room_id: i64) -> Result<LiveRoo
         .parser
         .parse_douyin_url(&douyin_url, &app_settings, RequestSource::ManualRefresh)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| RefreshRoomError {
+            message: error.to_string(),
+            pause_batch_ms: error.refresh_backoff().as_millis() as u64,
+        })?;
     // The refresh may have waited behind a batch while monitoring or recovery
     // already published a more recent snapshot.
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let current = db.get_room(room_id).map_err(|e| e.to_string())?;
     if current.auto_record_revision != snapshot.auto_record_revision
+        || current.last_live_check_at != snapshot.last_live_check_at
         || state.recoveries.busy(room_id)
     {
         return Ok(current);
     }
-    apply_live_info_in_db(&db, room_id, &info)
+    apply_live_info_in_db(&db, room_id, &info).map_err(Into::into)
 }
 
 fn pause_for_low_disk(state: &AppState, room: &mut LiveRoom) -> (&'static str, Option<String>) {
@@ -1387,7 +1409,10 @@ async fn add_room(state: State<'_, AppState>, url: String) -> Result<LiveRoom, S
 }
 
 #[tauri::command]
-async fn refresh_room(state: State<'_, AppState>, room_id: i64) -> Result<LiveRoom, String> {
+async fn refresh_room(
+    state: State<'_, AppState>,
+    room_id: i64,
+) -> Result<LiveRoom, RefreshRoomError> {
     let _operation = state.lifecycle.operation()?;
     refresh_room_internal(&state, room_id).await
 }
