@@ -28,6 +28,31 @@ export interface Resolution {
 
 export type AdvertisedResolution = 'not_provided' | 'unknown' | { known: Resolution }
 
+export interface QualityRound {
+  request_id: string
+  session_id: string | null
+  session_source: string
+  session_created_at: string | null
+  stream_id: string | null
+  http_status: number | null
+  session_http_status: number | null
+  elapsed_ms: number
+  codec_resolutions: NonNullable<RecordingQuality['codec_resolutions']>
+  selected_tier: string | null
+  codec: string | null
+  resolution: Resolution | null
+  reason: string
+  outcome: string
+}
+
+export interface QualityDiagnostics {
+  rounds: QualityRound[]
+  selected_round: number
+  elapsed_ms: number
+  cache_updated: boolean
+  stop_reason: string
+}
+
 export interface RecordingQuality {
   requested_quality: string
   selected_tier: string | null
@@ -36,6 +61,7 @@ export interface RecordingQuality {
   codec_resolutions: { h264: AdvertisedResolution; h265: AdvertisedResolution } | null
   source: Resolution | null
   attempts: number
+  diagnostics?: QualityDiagnostics | null
   video: { resolution: Resolution; codec: string; fps: number | null } | null
 }
 
@@ -98,6 +124,7 @@ export interface AppSettings {
   log_max_size_mib: number
   log_backup_count: number
   api_log_enabled: boolean
+  api_raw_log_enabled: boolean
   api_log_max_size_mib: number
   api_log_backup_count: number
 }
@@ -127,6 +154,7 @@ export interface RecordingLogInfo {
   directory: string
   last_error: string | null
   api_last_error: string | null
+  raw_last_error: string | null
 }
 
 export interface UpdateInfo {

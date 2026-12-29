@@ -207,11 +207,31 @@ test('fixed anchor folders default off, explain rename behavior, and persist opt
 test('legacy settings default to disabled API capture and hide its independent limits', async () => {
   const { state, html } = await settingsFixture()
   assert.equal(state.form.api_log_enabled, false)
+  assert.equal(state.form.api_raw_log_enabled, false)
+  assert.doesNotMatch(html, /aria-label="保存未脱敏的接口日志"/)
   assert.equal(state.form.api_log_max_size_mib, 5)
   assert.equal(state.form.api_log_backup_count, 4)
   assert.match(html, /记录接口响应/)
   assert.doesNotMatch(html, /aria-label="单个接口日志大小"/)
   assert.match(html, /douyin-api\.log/)
+})
+
+test('raw logging requires an explicit opt-in under API logging and resets with the parent', async () => {
+  const { state, html, saved } = await settingsFixture({ api_log_enabled: true })
+  assert.equal(state.form.api_raw_log_enabled, false)
+  assert.match(html, /aria-label="保存未脱敏的接口日志"/)
+  assert.match(html, /完整 ttwid.*请勿分享/)
+  state.form.api_raw_log_enabled = true
+  await state.onSave()
+  assert.equal(saved.at(-1).api_raw_log_enabled, true)
+  const reopened = await settingsFixture(saved.at(-1))
+  assert.equal(reopened.state.form.api_raw_log_enabled, true)
+  assert.match(reopened.html, /douyin-api-raw\.log 单独轮换/)
+  state.form.api_log_enabled = false
+  await state.onSave()
+  assert.equal(saved.at(-1).api_raw_log_enabled, false)
+  const legacy = await settingsFixture({ api_log_enabled: false, api_raw_log_enabled: true })
+  assert.equal(legacy.state.form.api_raw_log_enabled, false)
 })
 
 test('network settings default off and preserve opt-in with custom seconds for future recordings', async () => {

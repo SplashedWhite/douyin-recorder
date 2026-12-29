@@ -325,11 +325,18 @@
           <div class="auto-setting-row">
             <div>
               <div class="auto-setting-label">记录接口响应</div>
-              <div class="auto-setting-hint">观察直播中和下播后的响应变化</div>
+              <div class="auto-setting-hint">保存脱敏响应，按请求编号对照画质获取过程</div>
             </div>
-            <el-switch v-model="form.api_log_enabled" aria-label="记录接口响应" />
+            <el-switch v-model="form.api_log_enabled" aria-label="记录接口响应" @change="onApiLogChange" />
           </div>
           <template v-if="form.api_log_enabled">
+            <div class="auto-setting-row">
+              <div>
+                <div class="auto-setting-label">保存未脱敏的接口日志</div>
+                <div class="auto-setting-hint raw-warning">额外保存完整 ttwid、直播地址、签名和原始响应。仅供本机排查，请勿分享。关闭后已有文件仍会保留。</div>
+              </div>
+              <el-switch v-model="form.api_raw_log_enabled" aria-label="保存未脱敏的接口日志" />
+            </div>
             <div class="auto-setting-row">
               <span class="auto-setting-label">单个接口日志大小</span>
               <div class="number-setting">
@@ -351,11 +358,13 @@
         </div>
         <div class="quality-note log-budget">接口响应保存至 douyin-api.log，成功和失败都会记录，凭证会隐藏。保存设置后生效，不增加请求；关闭后保留已有文件。</div>
         <div v-if="form.api_log_enabled" class="quality-note log-budget">接口日志预计占用约 {{ apiLogBudgetText }}，默认约 25 MiB。调小份数会在后续写入时清理旧文件；单条完整响应可能超过大小阈值。</div>
+        <div v-if="form.api_log_enabled && form.api_raw_log_enabled" class="quality-note log-budget raw-warning">douyin-api-raw.log 单独轮换，按相同设置额外占用约 {{ apiLogBudgetText }}。</div>
         <div v-if="logInfo" class="log-directory">{{ logInfo.directory }}</div>
         <el-button @click="openLogFolder" :loading="openingLogs" :disabled="loadingLogs">打开日志文件夹</el-button>
-        <div class="quality-note">包含录制和自动监控记录。遇到问题时，可将文件夹中的日志文件提供给开发者。</div>
+        <div class="quality-note">反馈前请检查日志内容。请勿分享整个文件夹、douyin-api-raw.log 或其历史文件。</div>
         <div v-if="logInfo?.last_error" class="log-error" role="alert">录制日志最近一次保存失败（部分记录可能缺失）：{{ logInfo.last_error }}</div>
         <div v-if="logInfo?.api_last_error" class="log-error" role="alert">接口日志最近一次保存失败（部分响应可能缺失）：{{ logInfo.api_last_error }}</div>
+        <div v-if="logInfo?.raw_last_error" class="log-error" role="alert">未脱敏日志最近一次保存失败（部分响应可能缺失）：{{ logInfo.raw_last_error }}</div>
         <div v-if="logInfoError" class="log-error" role="alert">{{ logInfoError }}</div>
       </div>
 
@@ -481,6 +490,7 @@ const form = reactive({
   log_max_size_mib: 5,
   log_backup_count: 4,
   api_log_enabled: false,
+  api_raw_log_enabled: false,
   api_log_max_size_mib: 5,
   api_log_backup_count: 4,
 })
@@ -493,6 +503,10 @@ function formatLogBudget(size: number, count: number): string {
 
 const logBudgetText = computed(() => formatLogBudget(form.log_max_size_mib, form.log_backup_count))
 const apiLogBudgetText = computed(() => formatLogBudget(form.api_log_max_size_mib, form.api_log_backup_count))
+
+function onApiLogChange() {
+  if (!form.api_log_enabled) form.api_raw_log_enabled = false
+}
 
 async function onOpen() {
   void refreshLogInfo()
@@ -524,6 +538,7 @@ async function onOpen() {
   form.log_max_size_mib = store.settings.log_max_size_mib ?? 5
   form.log_backup_count = store.settings.log_backup_count ?? 4
   form.api_log_enabled = store.settings.api_log_enabled ?? false
+  form.api_raw_log_enabled = form.api_log_enabled && (store.settings.api_raw_log_enabled ?? false)
   form.api_log_max_size_mib = store.settings.api_log_max_size_mib ?? 5
   form.api_log_backup_count = store.settings.api_log_backup_count ?? 4
   autostartAvailable.value = null
@@ -598,6 +613,7 @@ async function onSave() {
   try {
     await store.saveSettings({
       ...form,
+      api_raw_log_enabled: form.api_log_enabled && form.api_raw_log_enabled,
       db_path: store.settings.db_path,
       launch_on_startup: autostartAvailable.value === true
         ? form.launch_on_startup
@@ -763,5 +779,8 @@ async function onSave() {
 .version-text {
   font-size: 12px;
   color: var(--color-text-tertiary);
+}
+.auto-setting-hint.raw-warning, .quality-note.raw-warning {
+  color: #a34e00;
 }
 </style>

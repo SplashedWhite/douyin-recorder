@@ -4,7 +4,7 @@ export function dimensions(size: Resolution): string {
   return `${size.width}×${size.height}`
 }
 
-export function highestResolution(quality: RecordingQuality, codec: 'h264' | 'h265'): string {
+export function highestResolution(quality: Pick<RecordingQuality, 'codec_resolutions' | 'video_codec'>, codec: 'h264' | 'h265'): string {
   const result = quality.codec_resolutions?.[codec]
   if (!result) return '未记录'
   if (codec === 'h265' && quality.video_codec === 'h264_only') return '仅 H.264 模式'

@@ -80,6 +80,7 @@ pub struct AppSettings {
     pub log_max_size_mib: u64,
     pub log_backup_count: usize,
     pub api_log_enabled: bool,
+    pub api_raw_log_enabled: bool,
     pub api_log_max_size_mib: u64,
     pub api_log_backup_count: usize,
 }
@@ -126,6 +127,7 @@ impl Default for AppSettings {
             log_max_size_mib: DEFAULT_LOG_MAX_SIZE_MIB,
             log_backup_count: DEFAULT_LOG_BACKUP_COUNT,
             api_log_enabled: false,
+            api_raw_log_enabled: false,
             api_log_max_size_mib: DEFAULT_LOG_MAX_SIZE_MIB,
             api_log_backup_count: DEFAULT_LOG_BACKUP_COUNT,
         }
@@ -421,14 +423,17 @@ mod tests {
         std::fs::write(&path, r#"{"quality":"HD1","log_max_size_mib":10}"#).unwrap();
         let mut settings = load_settings_from(&path).unwrap();
         assert!(!settings.api_log_enabled);
+        assert!(!settings.api_raw_log_enabled);
         assert_eq!(settings.api_log_max_size_mib, 5);
         assert_eq!(settings.api_log_backup_count, 4);
         settings.api_log_enabled = true;
+        settings.api_raw_log_enabled = true;
         settings.api_log_max_size_mib = 20;
         settings.api_log_backup_count = 6;
         save_settings_at(&settings, &path).unwrap();
         let loaded = load_settings_from(&path).unwrap();
         assert!(loaded.api_log_enabled);
+        assert!(loaded.api_raw_log_enabled);
         assert_eq!(loaded.api_log_max_size_mib, 20);
         assert_eq!(loaded.api_log_backup_count, 6);
         assert_eq!(loaded.log_max_size_mib, 10);

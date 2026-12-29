@@ -66,6 +66,7 @@ export const useRecorderStore = defineStore('recorder', () => {
     log_max_size_mib: 5,
     log_backup_count: 4,
     api_log_enabled: false,
+    api_raw_log_enabled: false,
     api_log_max_size_mib: 5,
     api_log_backup_count: 4,
   })

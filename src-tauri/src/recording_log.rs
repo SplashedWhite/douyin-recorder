@@ -16,14 +16,16 @@ pub struct RecordingLogInfo {
     pub directory: String,
     pub last_error: Option<String>,
     pub api_last_error: Option<String>,
+    pub raw_last_error: Option<String>,
 }
 
 pub struct RecordingLogger {
     recording: RotatingLog,
     api: RotatingLog,
+    raw: RotatingLog,
 }
 
-// Both logs share file management, but never share limits, locks or archive names.
+// Each output has its own write lock, error state and archive names.
 struct RotatingLog {
     directory: PathBuf,
     stem: &'static str,
@@ -33,6 +35,7 @@ struct RotatingLog {
 
 struct LogState {
     enabled: bool,
+    generation: u64,
     max_file_bytes: u64,
     backup_count: usize,
     prune_pending: bool,
@@ -46,6 +49,7 @@ impl RotatingLog {
             stem,
             state: Mutex::new(LogState {
                 enabled,
+                generation: 0,
                 max_file_bytes: crate::settings::DEFAULT_LOG_MAX_SIZE_MIB * MIB,
                 backup_count: crate::settings::DEFAULT_LOG_BACKUP_COUNT,
                 prune_pending: true,
@@ -72,6 +76,9 @@ impl RotatingLog {
             || state.max_file_bytes != max_file_bytes
             || state.backup_count != backup_count;
         if changed {
+            if state.enabled != enabled {
+                state.generation += 1;
+            }
             state.enabled = enabled;
             state.max_file_bytes = max_file_bytes;
             state.backup_count = backup_count;
@@ -81,9 +88,13 @@ impl RotatingLog {
     }
 
     fn write(&self, record: &Value) {
+        self.write_if_current(record, None);
+    }
+
+    fn write_if_current(&self, record: &Value, generation: Option<u64>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Recheck under the write lock so disabling also stops requests already in flight.
-        if !state.enabled {
+        if !state.enabled || generation.is_some_and(|g| g != state.generation) {
             return;
         }
         let result = (|| -> io::Result<()> {
@@ -103,7 +114,14 @@ impl RotatingLog {
             if size > 0 && size.saturating_add(bytes.len() as u64) > state.max_file_bytes {
                 self.rotate(state.backup_count)?;
             }
-            let mut file = OpenOptions::new().create(true).append(true).open(current)?;
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(current)?;
             file.write_all(&bytes)?;
             file.flush()
         })();
@@ -184,7 +202,8 @@ impl RecordingLogger {
     pub fn new(directory: PathBuf) -> Self {
         Self {
             recording: RotatingLog::new(directory.clone(), "recorder", true),
-            api: RotatingLog::new(directory, "douyin-api", false),
+            api: RotatingLog::new(directory.clone(), "douyin-api", false),
+            raw: RotatingLog::new(directory, "douyin-api-raw", false),
         }
     }
 
@@ -193,12 +212,18 @@ impl RecordingLogger {
             directory: self.recording.directory.to_string_lossy().into_owned(),
             last_error: self.recording.last_error(),
             api_last_error: self.api.last_error(),
+            raw_last_error: self.raw.last_error(),
         }
     }
 
     pub(crate) fn apply_settings(&self, settings: &crate::settings::AppSettings) {
         let (size, count) =
             normalized_limits(settings.api_log_max_size_mib, settings.api_log_backup_count);
+        self.raw.configure(
+            settings.api_log_enabled && settings.api_raw_log_enabled,
+            size * MIB,
+            count,
+        );
         self.api
             .configure(settings.api_log_enabled, size * MIB, count);
         let (size, count) = normalized_limits(settings.log_max_size_mib, settings.log_backup_count);
@@ -230,6 +255,17 @@ impl RecordingLogger {
 
     pub fn api_enabled(&self) -> bool {
         self.api.enabled()
+    }
+
+    // An opt-in only covers requests that start and finish in the same
+    // enabled interval. Never route raw data through a redacted log.
+    pub(crate) fn raw_generation(&self) -> Option<u64> {
+        let state = self.raw.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.enabled.then_some(state.generation)
+    }
+
+    pub(crate) fn write_raw(&self, generation: u64, record: &Value) {
+        self.raw.write_if_current(record, Some(generation));
     }
 
     pub fn write_api(&self, mut record: Value) {
@@ -776,6 +812,43 @@ mod tests {
         let state = restarted.api.state.lock().unwrap();
         assert_eq!(state.max_file_bytes, 5 * MIB);
         assert_eq!(state.backup_count, 4);
+    }
+
+    #[test]
+    fn raw_capture_requires_both_switches_and_cannot_outlive_an_enabled_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let logger = RecordingLogger::new(dir.path().into());
+        let mut settings = crate::settings::AppSettings {
+            api_raw_log_enabled: true,
+            ..Default::default()
+        };
+        logger.apply_settings(&settings);
+        assert!(logger.raw_generation().is_none());
+        settings.api_log_enabled = true;
+        logger.apply_settings(&settings);
+        let old = logger.raw_generation().unwrap();
+        settings.api_raw_log_enabled = false;
+        logger.apply_settings(&settings);
+        logger.write_raw(old, &json!({"ttwid":"late"}));
+        settings.api_raw_log_enabled = true;
+        logger.apply_settings(&settings);
+        logger.write_raw(old, &json!({"ttwid":"later"}));
+        assert!(!logger.raw.path(0).exists());
+        logger.raw.configure(true, 10, 1);
+        let generation = logger.raw_generation().unwrap();
+        for index in 1..=3 {
+            logger.write_raw(generation, &json!({"index":index}));
+        }
+        assert_eq!(
+            fs::read_to_string(logger.raw.path(1)).unwrap().trim(),
+            r#"{"index":2}"#
+        );
+        assert!(!logger.raw.path(2).exists());
+        assert!(!logger.api.path(0).exists());
+        settings.api_log_enabled = false;
+        logger.apply_settings(&settings);
+        assert!(logger.raw_generation().is_none());
+        assert!(logger.raw.path(0).exists());
     }
 
     #[test]

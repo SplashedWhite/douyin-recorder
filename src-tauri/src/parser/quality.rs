@@ -67,7 +67,7 @@ impl AdvertisedResolution {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct CodecResolutions {
     pub h264: AdvertisedResolution,
     pub h265: AdvertisedResolution,
@@ -96,8 +96,9 @@ pub(crate) struct StreamQuality {
     pub(crate) codec_resolutions: CodecResolutions,
     #[serde(skip)]
     tier_order: usize,
-    codec: Option<&'static str>,
-    resolution: Option<Resolution>,
+    pub(super) codec: Option<&'static str>,
+    pub(super) resolution: Option<Resolution>,
+    pub(super) selection_reason: &'static str,
     fps: Option<u32>,
     bitrate: Option<u32>,
 }
@@ -131,19 +132,51 @@ impl StreamQuality {
         matches!((self.resolution, self.source), (Some(r), Some(s)) if r.short() >= s.short())
     }
 
+    pub(super) fn above_720(self) -> bool {
+        self.resolution.is_some_and(|r| r.short() > 720)
+    }
+
+    fn matches_preference(self, preference: VideoCodecPreference) -> bool {
+        self.codec
+            == Some(match preference {
+                VideoCodecPreference::PreferH265 => "hevc",
+                VideoCodecPreference::Auto | VideoCodecPreference::H264Only => "h264",
+            })
+    }
+
     // A missing resolution is common for genuine original streams. Keep the
     // existing choice if the dimensions cannot be compared reliably.
     pub(super) fn better_than(self, other: Self, preference: VideoCodecPreference) -> bool {
         let (Some(a), Some(b)) = (self.resolution, other.resolution) else {
             return false;
         };
-        let preferred_codec = match preference {
-            VideoCodecPreference::PreferH265 => "hevc",
-            VideoCodecPreference::Auto | VideoCodecPreference::H264Only => "h264",
-        };
         let rank =
-            |r: Resolution, q: Self| (r.rank(), q.codec == Some(preferred_codec), q.fps, q.bitrate);
+            |r: Resolution, q: Self| (r.rank(), q.matches_preference(preference), q.fps, q.bitrate);
         rank(a, self) > rank(b, other)
+    }
+
+    pub(super) fn comparison_reason(
+        self,
+        other: Self,
+        preference: VideoCodecPreference,
+    ) -> &'static str {
+        if self.resolution.is_none() || other.resolution.is_none() {
+            "分辨率信息不足，保留常规流"
+        } else if self.resolution.map(Resolution::rank) != other.resolution.map(Resolution::rank) {
+            "分辨率更高"
+        } else if self.matches_preference(preference) && !other.matches_preference(preference) {
+            if preference == VideoCodecPreference::Auto {
+                "同分辨率，自动优先 H.264"
+            } else {
+                "同分辨率，符合编码偏好"
+            }
+        } else if self.fps != other.fps {
+            "同分辨率，帧率更高或已标注"
+        } else if self.bitrate != other.bitrate {
+            "同分辨率，码率更高或已标注"
+        } else {
+            "比较结果相同，保留常规流"
+        }
     }
 
     pub(super) fn with_source_and_offers_from(mut self, original: Self) -> Self {
@@ -169,11 +202,23 @@ pub(super) fn select_stream(
         return first;
     };
     let (url, mut spec) = streams.select(preferred, video_codec);
-    let better = if preferred != "ORIGIN" && spec.tier_order != first.1.tier_order {
+    let compare_tier = preferred != "ORIGIN" && spec.tier_order != first.1.tier_order;
+    let better = if compare_tier {
         spec.tier_order < first.1.tier_order
     } else {
         spec.better_than(first.1, video_codec)
     };
+    if !url.is_empty() && !first.0.is_empty() {
+        let reason = if compare_tier {
+            "优先匹配所选档位"
+        } else if better {
+            spec.comparison_reason(first.1, video_codec)
+        } else {
+            first.1.comparison_reason(spec, video_codec)
+        };
+        first.1.selection_reason = reason;
+        spec.selection_reason = reason;
+    }
     if !url.is_empty() && (first.0.is_empty() || better) {
         spec.stream_field = "web_stream_url";
         return (url, spec.with_source_and_offers_from(first.1));
@@ -280,6 +325,11 @@ impl StreamUrl {
                 source,
                 stream_field: "stream_url",
                 sdk_key: metadata_key,
+                selection_reason: if video_codec == VideoCodecPreference::H264Only {
+                    "仅 H.264 模式"
+                } else {
+                    "选择可用流"
+                },
                 codec,
                 resolution,
                 fps: number(&params["fps"]).or_else(|| number(&option["fps"])),

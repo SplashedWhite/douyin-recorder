@@ -837,6 +837,8 @@ async fn start_record_from_info_inner(
             "recovery_from_task_id": recovery.map(|(_, previous)| previous),
             "quality": settings::normalize_quality(&info.requested_quality), "video_codec": info.video_codec, "stream_quality": info.stream_quality,
             "quality_rechecks": info.quality_rechecks, "segmented": segment_output.is_some(),
+            "diagnostics": info.diagnostics, "broadcast_id": info.broadcast_id,
+            "proxy_used": !app_settings.proxy.trim().is_empty(),
             "segment_duration_minutes": app_settings.segment_duration_minutes, "output_path": output_str,
             "ffmpeg_reconnect_enabled": app_settings.ffmpeg_reconnect_enabled,
             "ffmpeg_rw_timeout_secs": app_settings.ffmpeg_rw_timeout_secs,

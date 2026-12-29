@@ -318,6 +318,22 @@ async fn manual_start_passes_the_upgraded_stream_to_ffmpeg_and_creates_one_task(
     );
     assert_eq!(quality.source, parser::Resolution::new(1920, 1080));
     assert_eq!(quality.attempts, 2);
+    let diagnostics = quality.diagnostics.as_ref().unwrap();
+    assert_eq!(diagnostics.selected_round, 2);
+    assert_eq!(diagnostics.rounds.len(), 2);
+    assert_eq!(
+        diagnostics.rounds[0].resolution,
+        parser::Resolution::new(1280, 720)
+    );
+    assert_eq!(
+        diagnostics.rounds[1].resolution,
+        parser::Resolution::new(1920, 1080)
+    );
+    assert_ne!(
+        diagnostics.rounds[0].stream_id,
+        diagnostics.rounds[1].stream_id
+    );
+    assert!(!serde_json::to_string(diagnostics).unwrap().contains(".flv"));
     let video = quality.video.as_ref().unwrap();
     assert_eq!(video.codec, "H.264");
     assert_eq!(

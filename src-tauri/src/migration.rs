@@ -44,6 +44,7 @@ pub fn save_settings(
     // Refuse to overwrite an unreadable file, including in release builds.
     let persisted = settings::read_existing_settings(settings_path)?;
     new_settings.db_path = db.path().to_string_lossy().to_string();
+    new_settings.api_raw_log_enabled &= new_settings.api_log_enabled;
     if !autostart.can_manage() {
         // Debug and release share this file. Ignore a stale or manipulated UI value.
         new_settings.launch_on_startup = persisted

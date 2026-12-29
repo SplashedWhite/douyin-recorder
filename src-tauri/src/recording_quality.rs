@@ -1,4 +1,4 @@
-use crate::parser::{CodecResolutions, LiveInfo, Resolution};
+use crate::parser::{CodecResolutions, LiveInfo, QualityDiagnostics, Resolution};
 use crate::settings::{normalize_quality, VideoCodecPreference};
 use crate::{emit_recording_event, recording_log, AppHandle, AppState};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ pub struct RecordingQuality {
     pub codec_resolutions: Option<CodecResolutions>,
     pub source: Option<Resolution>,
     pub attempts: usize,
+    pub(crate) diagnostics: Option<QualityDiagnostics>,
     pub video: Option<VideoStream>,
 }
 
@@ -30,6 +31,7 @@ impl RecordingQuality {
             codec_resolutions: Some(info.stream_quality.codec_resolutions),
             source: info.stream_quality.source,
             attempts: 1 + info.quality_rechecks,
+            diagnostics: info.diagnostics.clone(),
             video: None,
         }
     }
@@ -109,6 +111,7 @@ mod tests {
         assert_eq!(quality.selected_tier, None);
         assert_eq!(quality.highest_tier, None);
         assert!(quality.codec_resolutions.is_none());
+        assert!(quality.diagnostics.is_none());
     }
 
     #[test]

@@ -8,7 +8,10 @@ use tokio::sync::{Mutex, Semaphore};
 use crate::recording_log::RecordingLogger;
 use crate::settings::{normalize_quality, AppSettings, VideoCodecPreference};
 
+mod diagnostics;
 mod origin;
+use diagnostics::ApiTrace;
+pub(crate) use diagnostics::QualityDiagnostics;
 mod quality;
 pub(crate) use quality::{CodecResolutions, Resolution};
 use quality::{StreamQuality, StreamUrl};
@@ -43,54 +46,6 @@ impl RequestSource {
     }
 }
 
-struct ApiTrace {
-    started_at: chrono::DateTime<chrono::Local>,
-    http_status: Option<u16>,
-    body: Option<String>,
-    body_error: Option<String>,
-    stage: &'static str,
-    conclusion: &'static str,
-}
-
-impl ApiTrace {
-    fn new() -> Self {
-        Self {
-            started_at: chrono::Local::now(),
-            http_status: None,
-            body: None,
-            body_error: None,
-            stage: "session",
-            conclusion: "检测失败",
-        }
-    }
-
-    fn record(
-        self,
-        room_id: &str,
-        source: RequestSource,
-        attempt: usize,
-        result: &Result<LiveInfo, ParseError>,
-    ) -> serde_json::Value {
-        let (response_format, response) = match self.body {
-            Some(body) => match serde_json::from_str::<serde_json::Value>(&body) {
-                Ok(value) => ("json", value),
-                Err(_) => ("text", serde_json::Value::String(body)),
-            },
-            None => ("none", serde_json::Value::Null),
-        };
-        serde_json::json!({
-            "started_at": self.started_at.to_rfc3339(),
-            "finished_at": chrono::Local::now().to_rfc3339(),
-            "platform_room_id": room_id, "source": source.label(), "attempt": attempt,
-            "http_status": self.http_status, "stage": self.stage,
-            "result": match result { Ok(info) if info.is_live => "live", Ok(_) => "offline", Err(_) => "failed" },
-            "conclusion": self.conclusion, "response_format": response_format, "response": response,
-            "error": result.as_ref().err().map(ToString::to_string),
-            "response_read_error": self.body_error,
-        })
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct LiveInfo {
     pub platform: String,
@@ -105,6 +60,7 @@ pub struct LiveInfo {
     pub video_codec: VideoCodecPreference,
     pub stream_quality: StreamQuality,
     pub quality_rechecks: usize,
+    pub(crate) diagnostics: Option<QualityDiagnostics>,
     pub(crate) broadcast_id: Option<String>,
 }
 
@@ -173,6 +129,7 @@ struct ClientSession {
     client: reqwest::Client,
     ttwid: String,
     created_at: Instant,
+    created_local: chrono::DateTime<chrono::Local>,
 }
 
 pub struct DouyinParser {
@@ -279,27 +236,23 @@ impl DouyinParser {
             }
             _ => &self.manual_slots,
         };
+        let started = Instant::now();
         let mut rejected = None;
         for attempt in 0..2 {
-            let mut trace = (ticket.is_some()
-                || self
-                    .logger
-                    .as_ref()
-                    .is_some_and(|logger| logger.api_enabled()))
-            .then(ApiTrace::new);
+            let mut trace = ApiTrace::new(
+                self.logger.as_deref(),
+                ticket.is_some(),
+                !settings.proxy.trim().is_empty(),
+            );
             let mut requested_session = None;
             let mut result = bounded(ticket.as_deref_mut(), async {
-                if let Some(trace) = &mut trace {
-                    trace.stage = "session_queue";
-                }
+                trace.stage = "session_queue";
                 let _permit = slots.acquire().await.expect("parser slots stay open");
                 let session = {
                     // Only session initialization is serialized. A late rejection
                     // of an old session must not invalidate another room's refresh.
                     let mut cached = self.session.lock().await;
-                    if let Some(trace) = &mut trace {
-                        trace.stage = "session";
-                    }
+                    trace.stage = "session";
                     if cached.as_ref().is_some_and(|current| {
                         rejected
                             .as_ref()
@@ -311,7 +264,15 @@ impl DouyinParser {
                         current.proxy != settings.proxy.trim()
                             || current.created_at.elapsed() >= SESSION_TTL
                     }) {
-                        *cached = Some(Arc::new(build_session(settings, session_url).await?));
+                        trace.session_source = match cached.as_ref() {
+                            Some(s) if s.proxy != settings.proxy.trim() => "代理变更",
+                            Some(_) => "缓存过期",
+                            None if rejected.is_some() => "鉴权刷新",
+                            None => "新建会话",
+                        };
+                        *cached = Some(Arc::new(
+                            build_session(settings, session_url, &mut trace).await?,
+                        ));
                     }
                     cached.as_ref().expect("session initialized").clone()
                 };
@@ -330,9 +291,7 @@ impl DouyinParser {
             .await;
             // Even when cancellation interrupts an error-body read, preserve the
             // already received HTTP classification for monitoring cooldowns.
-            if let (Err(error), Some(status)) =
-                (&mut result, trace.as_ref().and_then(|t| t.http_status))
-            {
+            if let (Err(error), Some(status)) = (&mut result, trace.http_status) {
                 if let Ok(status) = reqwest::StatusCode::from_u16(status) {
                     if !status.is_success() {
                         let http = ParseError::http(status);
@@ -341,28 +300,44 @@ impl DouyinParser {
                     }
                 }
             }
-            if let (Some(logger), Some(trace)) = (&self.logger, trace) {
-                logger.write_api(recovery_context(
-                    trace.record(&room_id, source, attempt + 1, &result),
-                    ticket.as_deref(),
-                ));
-            }
+            let round = trace.finish(
+                self.logger.as_deref(),
+                &room_id,
+                source,
+                attempt + 1,
+                None,
+                ticket.as_deref(),
+                &result,
+            );
             match result {
-                Ok(mut info)
-                    if origin_recording
-                        && info.is_live
-                        && !info.stream_url.is_empty()
-                        && info.stream_quality.needs_recheck() =>
-                {
-                    self.recheck_origin(
-                        &mut info,
-                        &requested_session.expect("successful request has a session"),
-                        source,
-                        attempt + 1,
-                        (session_url, room_api_url),
-                        ticket,
-                    )
-                    .await?;
+                Ok(mut info) if recording && info.is_live && !info.stream_url.is_empty() => {
+                    let mut diagnostics = QualityDiagnostics::first(round);
+                    if origin_recording && info.stream_quality.needs_recheck() {
+                        self.recheck_origin(
+                            &mut info,
+                            &mut diagnostics,
+                            &requested_session.expect("successful request has a session"),
+                            source,
+                            attempt + 1,
+                            (session_url, room_api_url),
+                            ticket,
+                        )
+                        .await?;
+                    } else if origin_recording && info.stream_quality.reached_source() {
+                        diagnostics.stop_reason = "首次获取已达到主播推流分辨率".into();
+                    } else if !origin_recording {
+                        diagnostics.stop_reason = "仅原画档位会复查".into();
+                    } else if info.stream_quality.above_720() {
+                        diagnostics.stop_reason = "首轮分辨率短边已超过 720 像素，未复查".into();
+                    } else if info.stream_quality.source.is_some()
+                        && info.stream_quality.resolution.is_some()
+                    {
+                        diagnostics.stop_reason = "主播推流标注短边未超过 720 像素，未复查".into();
+                    } else {
+                        diagnostics.stop_reason = "缺少可比较的分辨率，未复查".into();
+                    }
+                    diagnostics.elapsed_ms = started.elapsed().as_millis() as u64;
+                    info.diagnostics = Some(diagnostics);
                     return Ok(info);
                 }
                 Err(error)
@@ -504,18 +479,24 @@ fn build_client(settings: &AppSettings) -> Result<reqwest::Client, ParseError> {
 async fn build_session(
     settings: &AppSettings,
     session_url: &str,
+    trace: &mut ApiTrace,
 ) -> Result<ClientSession, ParseError> {
     let client = build_client(settings)?;
-    let ttwid = get_ttwid(&client, session_url).await?;
+    let ttwid = get_ttwid(&client, session_url, trace).await?;
     Ok(ClientSession {
         proxy: settings.proxy.trim().to_owned(),
         client,
         ttwid,
         created_at: Instant::now(),
+        created_local: chrono::Local::now(),
     })
 }
 
-async fn get_ttwid(client: &reqwest::Client, session_url: &str) -> Result<String, ParseError> {
+async fn get_ttwid(
+    client: &reqwest::Client,
+    session_url: &str,
+    trace: &mut ApiTrace,
+) -> Result<String, ParseError> {
     let response = client
         .get(session_url)
         .header(USER_AGENT, DOUYIN_UA)
@@ -523,6 +504,8 @@ async fn get_ttwid(client: &reqwest::Client, session_url: &str) -> Result<String
         .await
         .map_err(|error| ParseError::new(format!("获取 ttwid 失败: {}", error)))?;
 
+    trace.session_http_status = Some(response.status().as_u16());
+    trace.note_cookie_names(response.headers());
     if !response.status().is_success() {
         return Err(ParseError::http(response.status()));
     }
@@ -554,11 +537,9 @@ async fn request_room(
     video_codec: VideoCodecPreference,
     recording: bool,
     room_api_url: &str,
-    trace: &mut Option<ApiTrace>,
+    trace: &mut ApiTrace,
 ) -> Result<LiveInfo, ParseError> {
-    if let Some(trace) = trace {
-        trace.stage = "request";
-    }
+    trace.stage = "request";
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(DOUYIN_UA));
     headers.insert(
@@ -578,10 +559,12 @@ async fn request_room(
         &browser_name=Chrome&browser_version=120&web_rid={}",
         room_api_url, room_id
     );
-    if recording && video_codec != VideoCodecPreference::H264Only {
+    let double_stream = recording && video_codec != VideoCodecPreference::H264Only;
+    if double_stream {
         api_url.push_str("&is_need_double_stream=true");
     }
 
+    trace.request(session, &api_url, double_stream, quality, video_codec);
     let response = session
         .client
         .get(&api_url)
@@ -591,19 +574,16 @@ async fn request_room(
         .map_err(|error| ParseError::new(format!("请求抖音 API 失败: {}", error)))?;
 
     let status = response.status();
-    if let Some(trace) = trace {
-        trace.http_status = Some(status.as_u16());
-    }
-    if !status.is_success() && trace.is_none() {
+    trace.note_cookie_names(response.headers());
+    trace.http_status = Some(status.as_u16());
+    if !status.is_success() && !trace.read_errors {
         return Err(ParseError::http(status));
     }
     let body = match response.text().await {
         Ok(body) => body,
         Err(error) => {
             let message = format!("读取响应失败: {}", error);
-            if let Some(trace) = trace {
-                trace.body_error = Some(message.clone());
-            }
+            trace.body_error = Some(message.clone());
             // Reading an error body is diagnostic only; preserve HTTP retry classification.
             return Err(if status.is_success() {
                 ParseError::new(message)
@@ -617,11 +597,9 @@ async fn request_room(
     } else {
         Err(ParseError::http(status))
     };
-    if let Some(trace) = trace {
-        trace.body = Some(body);
-        if let Ok((_, conclusion)) = &parsed {
-            trace.conclusion = conclusion;
-        }
+    trace.body = Some(body);
+    if let Ok((_, conclusion)) = &parsed {
+        trace.conclusion = conclusion;
     }
     parsed.map(|(info, _)| info)
 }
@@ -733,6 +711,7 @@ fn parse_room_response_with_conclusion(
             video_codec,
             stream_quality,
             quality_rechecks: 0,
+            diagnostics: None,
             broadcast_id,
         },
         if is_live {

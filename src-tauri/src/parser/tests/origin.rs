@@ -1,5 +1,5 @@
 use super::{api_records, diagnostic_parser, mock_response, mock_server, parse_room_response};
-use crate::parser::{AppSettings, DouyinParser, LiveInfo, RequestSource};
+use crate::parser::{AppSettings, DouyinParser, LiveInfo, QualityDiagnostics, RequestSource};
 use crate::recovery::Recoveries;
 use crate::settings::VideoCodecPreference::{self, Auto, H264Only, PreferH265};
 use serde_json::{json, Value};
@@ -58,6 +58,16 @@ async fn dual_stream_selects_higher_resolution_without_a_second_guest() {
     assert_eq!(q["source"]["height"], 1088);
     assert_eq!(q["stream_field"], "web_stream_url");
     assert_eq!(q["codec"], "hevc");
+    let diagnostics = info.diagnostics.unwrap();
+    assert_eq!(diagnostics.rounds.len(), 1);
+    assert!(diagnostics.stop_reason.contains("超过 720"));
+    let round = &diagnostics.rounds[0];
+    assert_eq!(round.reason, "分辨率更高");
+    assert_eq!(round.codec.as_deref(), Some("hevc"));
+    assert_eq!(
+        round.codec_resolutions,
+        info.stream_quality.codec_resolutions
+    );
     let calls = server.await.unwrap();
     assert!(calls[1].contains("&is_need_double_stream=true"));
 }
@@ -93,6 +103,32 @@ fn preserves_standard_stream_for_ties_or_unknown_dimensions() {
             "primary.flv"
         );
     }
+}
+
+#[tokio::test]
+async fn refresh_after_rejection_does_not_add_a_quality_round() {
+    let (dir, parser, _) = diagnostic_parser(true);
+    let (base, server) = mock_server(vec![
+        guest("old"),
+        mock_response(444, "", false),
+        guest("renewed"),
+        reply("1920x1080", "second"),
+    ])
+    .await;
+    let info = check(&parser, &base, RequestSource::ManualStart).await;
+    let diagnostics = info.diagnostics.unwrap();
+    assert_eq!(diagnostics.rounds.len(), 1);
+    let round = &diagnostics.rounds[0];
+    assert_eq!(round.session_source, "鉴权刷新");
+    let logs = api_records(&dir);
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0]["http_status"], 444);
+    assert_eq!(logs[1]["request_id"], round.request_id);
+    assert_ne!(
+        logs[0]["round"]["session_id"],
+        logs[1]["round"]["session_id"]
+    );
+    assert_eq!(server.await.unwrap().len(), 4);
 }
 
 fn select_codec(body: &Value, quality: &str, preference: VideoCodecPreference) -> LiveInfo {
@@ -472,6 +508,19 @@ async fn promotes_the_best_guest_and_reuses_it_without_more_checks() {
         let logs = api_records(&dir);
         assert_eq!(logs.len(), 3);
         assert_eq!(logs[1]["quality_recheck"], 1);
+        let diag = info.diagnostics.unwrap();
+        assert!(diag.cache_updated);
+        assert_eq!(diag.selected_round, 2);
+        assert_eq!(diag.rounds.len(), 2);
+        let reused = &next.diagnostics.as_ref().unwrap().rounds[0];
+        assert_eq!(reused.session_source, "复用缓存");
+        assert_ne!(diag.rounds[0].session_id, reused.session_id);
+        assert_eq!(diag.rounds[1].session_id, reused.session_id);
+        assert_eq!(diag.rounds[1].session_created_at, reused.session_created_at);
+        assert_eq!(logs[1]["request_id"], diag.rounds[1].request_id);
+        assert_eq!(logs[1]["round"]["session_id"], json!(reused.session_id));
+        assert_ne!(logs[2]["request_id"], logs[1]["request_id"]);
+        assert!(!dir.path().join("logs/douyin-api-raw.log").exists());
         assert!(!format!("{logs:?}").contains("guest-"));
     }
 }
@@ -497,11 +546,83 @@ async fn stops_at_two_rechecks_and_keeps_the_best_not_the_last() {
         let info = check(&parser, &base, RequestSource::ManualStart).await;
         assert_eq!(info.quality_rechecks, 2);
         assert_eq!(info.stream_url, winner);
+        let diag = info.diagnostics.unwrap();
+        assert_eq!(diag.rounds.len(), 3);
+        assert_eq!(
+            diag.selected_round,
+            match winner {
+                "middle" => 2,
+                "last" => 3,
+                _ => 1,
+            }
+        );
+        assert_eq!(diag.cache_updated, winner != "first");
         assert_eq!(
             parser.session.lock().await.as_ref().unwrap().ttwid,
             guest_id
         );
         assert_eq!(server.await.unwrap().len(), 6);
+    }
+}
+
+#[tokio::test]
+async fn raw_is_opt_in_and_the_same_ids_link_history_and_both_logs() {
+    let (dir, parser, logger) = diagnostic_parser(true);
+    logger.apply_settings(&AppSettings {
+        api_log_enabled: true,
+        api_raw_log_enabled: true,
+        ..Default::default()
+    });
+    let url = "https://cdn.example/recording.flv?sign=private-address";
+    let mut body = live("1920x1080", url);
+    body["data"]["data"][0]["stream_url"]["flv_pull_url"] = json!({"FULL_HD1":url});
+    let body = format!(" {}\n", body);
+    let guest_reply = guest("private-guest").replace(
+        "Set-Cookie: ttwid=",
+        "Set-Cookie: another_id=ignored-value; Path=/\r\nSet-Cookie: ttwid=",
+    );
+    let (base, server) = mock_server(vec![guest_reply, mock_response(200, &body, false)]).await;
+    let info = check(&parser, &base, RequestSource::ManualStart).await;
+    assert_eq!(server.await.unwrap().len(), 2);
+    let snapshot = crate::recording_quality::RecordingQuality::new(&info);
+    let history = serde_json::to_string(&snapshot).unwrap();
+    let restored: crate::recording_quality::RecordingQuality =
+        serde_json::from_str(&history).unwrap();
+    let round = &restored.diagnostics.as_ref().unwrap().rounds[0];
+    assert_eq!(round.session_id.as_ref().unwrap().len(), 12);
+    assert_eq!(round.stream_id.as_ref().unwrap().len(), 12);
+    logger.write(
+        "INFO",
+        "recording_start_requested",
+        None,
+        None,
+        json!({"diagnostics":snapshot.diagnostics}),
+    );
+    let ordinary = api_records(&dir);
+    let raw = std::fs::read_to_string(dir.path().join("logs/douyin-api-raw.log")).unwrap();
+    assert!(!raw.contains("ignored-value"));
+    let raw: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(raw["ttwid"], "private-guest");
+    assert_eq!(raw["response"], body);
+    assert!(raw["request_url"]
+        .as_str()
+        .unwrap()
+        .contains("is_need_double_stream=true"));
+    for entry in [&ordinary[0], &raw] {
+        assert_eq!(entry["request_id"], round.request_id);
+        assert_eq!(entry["issued_names"], json!(["another_id", "ttwid"]));
+        assert_eq!(entry["streams"].as_array().unwrap().len(), 2);
+        for item in entry["streams"].as_array().unwrap() {
+            assert_eq!(item["stream_id"], json!(round.stream_id));
+        }
+    }
+    let recorder = std::fs::read_to_string(dir.path().join("logs/recorder.log")).unwrap();
+    for text in [history, recorder, serde_json::to_string(&ordinary).unwrap()] {
+        assert!(text.contains(&round.request_id));
+        assert!(text.contains(round.session_id.as_ref().unwrap()));
+        for secret in ["private-guest", "private-address", "ignored-value"] {
+            assert!(!text.contains(secret));
+        }
     }
 }
 
@@ -642,8 +763,10 @@ async fn a_stalled_guest_request_times_out_or_honors_recovery_cancellation() {
         let mut ticket = registry.begin(1, 10, "manual", 120).unwrap();
         let id = ticket.id;
         let start = Instant::now();
+        let mut diagnostics = QualityDiagnostics::default();
         let probe = parser.recheck_origin(
             &mut info,
+            &mut diagnostics,
             &initial,
             RequestSource::RecordingRecovery,
             1,
@@ -700,6 +823,7 @@ async fn delayed_start_reuses_the_winning_guest_from_another_room() {
     parser
         .recheck_origin(
             &mut first,
+            &mut QualityDiagnostics::default(),
             &initial,
             RequestSource::ManualStart,
             1,

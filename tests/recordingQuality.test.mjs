@@ -52,6 +52,7 @@ test('task tooltip distinguishes actual dimensions, source, saved preferences an
     const app = vue.createSSRApp(component, { quality })
     app.component('el-tooltip', { render() { return vue.h('div', [this.$slots.default(), this.$slots.content()]) } })
     app.component('el-icon', { render: () => null })
+    app.component('el-dialog', { render() { return vue.h('section', this.$slots.default()) } })
     return renderToString(app)
   }
   const html = await render(quality)
@@ -71,6 +72,50 @@ test('task tooltip distinguishes actual dimensions, source, saved preferences an
   const grouped = await render({ ...quality, codec_resolutions })
   const sections = grouped.match(/<dl\b.*?<\/dl>/gs)
   assert.equal(sections.length, 3)
+  assert.doesNotMatch(grouped, /查看画质获取过程|aria-haspopup="dialog"/)
+  const round = {
+    session_id: 'AB1234CDEF98', stream_id: 'F320577BD741', session_source: '复用缓存',
+    request_id: 'sample-1', elapsed_ms: 200, http_status: 200, selected_tier: 'ORIGIN',
+    codec: 'hevc', resolution: codec_resolutions.h265.known, reason: '分辨率更高', outcome: '首次获取',
+    codec_resolutions,
+  }
+  const detail = await render({ ...quality, codec_resolutions, diagnostics: {
+    selected_round: 2, elapsed_ms: 640, cache_updated: true, stop_reason: '已完成两次复查',
+    rounds: [
+      { ...round, request_id: 'sample-0', session_id: 'first', stream_id: 'not-selected' },
+      { ...round, session_source: '重新获取', outcome: '优于此前结果' },
+      { ...round, request_id: 'sample-2', session_id: null, stream_id: null, outcome: '请求失败' },
+    ],
+  } })
+  const hover = detail.match(/<dl\b.*?<\/dl>/gs)[3]
+  assert.match(hover, /AB1234CDEF98.*重新获取.*F320577BD741.*第 2 次.*640 ms/s)
+  assert.doesNotMatch(hover, /first|not-selected/)
+  assert.match(detail, /<span[^>]*role="button"[^>]*aria-haspopup="dialog"/)
+  assert.match(detail, /<button[^>]*type="button"[^>]*aria-haspopup="dialog"[^>]*>.*?查看画质获取过程\s*<\/button>/s)
+  const panel = detail.slice(detail.indexOf('class="quality-history"'))
+  assert.match(panel, /实际录制.*960×720.*H\.264.*18\.012 FPS.*推流标注.*1440×1088.*采用第 2 次/s)
+  assert.match(panel, /H\.264 最高.*H\.265 最高.*耗时/s)
+  const rows = panel.match(/<tr\b[^>]*>.*?<\/tr>/gs).slice(1)
+  assert.equal(rows.length, 3)
+  assert.equal(rows.filter(row => row.includes('class="chosen"')).length, 1)
+  assert.match(rows[1], /class="chosen".*第 2 次.*952×720.*1440×1080.*原画 H\.265.*200 ms/s)
+  assert.match(rows[2], /请求失败/)
+  assert.doesNotMatch(rows.join(''), /sample-|AB1234CDEF98|F320577BD741/)
+  assert.match(panel, /<details class="requests"><summary[^>]*>请求明细<\/summary>/)
+  assert.doesNotMatch(panel, /<details[^>]* open/)
+  assert.equal((panel.match(/class="ids"/g) ?? []).length, 3)
+  assert.doesNotMatch(panel, /未检测到分辨率/)
+  const single = await render({
+    ...quality, video: null, video_codec: 'h264_only', attempts: 1, codec_resolutions,
+    diagnostics: {
+      selected_round: 1, elapsed_ms: 200, cache_updated: false, stop_reason: '无需复查',
+      rounds: [{ ...round, codec: 'h264', resolution: codec_resolutions.h264.known }],
+    },
+  })
+  const singlePanel = single.slice(single.indexOf('class="quality-history"'))
+  assert.match(singlePanel, /未检测到分辨率.*952×720.*仅 H\.264 模式.*无需复查.*共 1 次/s)
+  assert.doesNotMatch(singlePanel, /1440×1080|写入缓存|改写会话缓存|FPS|采用第 1 次/)
+  assert.match(panel, /sample-0.*1440×1080.*优于此前结果.*sample-1.*请求失败.*sample-2.*已将选中会话写入缓存/s)
   assert.match(sections[0], /画质偏好.*实际选用档位.*编码偏好/s)
   assert.match(sections[1], /主播推流.*H\.264 最高分辨率<\/dt><dd>952×720.*H\.265 最高分辨率<\/dt><dd>1440×1080.*画质获取次数/s)
   assert.match(sections[2], /实际录制分辨率.*960×720.*视频编码.*H\.264.*开录时帧率/s)
