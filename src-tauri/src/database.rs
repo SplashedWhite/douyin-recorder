@@ -1,4 +1,5 @@
 use crate::auto_policy::AutoMonitorMode;
+use crate::recording_quality::RecordingQuality;
 use crate::segment_store::{read_segment, SEGMENT_COLUMNS};
 use crate::segments::SegmentOutput;
 use rusqlite::{Connection, Result};
@@ -46,6 +47,7 @@ pub struct RecordTask {
     pub recovery_from_task_id: Option<i64>,
     pub conversion_state: String,
     pub conversion_error: Option<String>,
+    pub recording_quality: Option<RecordingQuality>,
     pub segment_output: Option<SegmentOutput>,
     pub segments: Vec<crate::segments::RecordSegment>,
 }
@@ -284,6 +286,12 @@ impl Database {
         if !columns.iter().any(|name| name == "conversion_error") {
             self.conn.execute(
                 "ALTER TABLE record_tasks ADD COLUMN conversion_error TEXT",
+                [],
+            )?;
+        }
+        if !columns.iter().any(|name| name == "recording_quality") {
+            self.conn.execute(
+                "ALTER TABLE record_tasks ADD COLUMN recording_quality TEXT",
                 [],
             )?;
         }
@@ -564,7 +572,7 @@ impl Database {
     // Keep rows for one task contiguous so the parent and output JSON are
     // decoded only once. LEFT JOIN also preserves single files and empty sessions.
     fn query_tasks(&self, task_id: Option<i64>) -> Result<Vec<RecordTask>> {
-        const SEGMENT_START: usize = 12;
+        const SEGMENT_START: usize = 13;
         let filter = if task_id.is_some() {
             "WHERE t.id = ?1"
         } else {
@@ -573,7 +581,7 @@ impl Database {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT t.id, t.room_id, t.status, t.start_time, t.end_time, t.file_path, t.file_size,
                     t.trigger, t.recovery_from_task_id, t.conversion_state, t.conversion_error,
-                    o.output_json, {SEGMENT_COLUMNS}
+                    o.output_json, t.recording_quality, {SEGMENT_COLUMNS}
              FROM record_tasks t
              LEFT JOIN segment_outputs o ON o.task_id = t.id
              LEFT JOIN record_segments s ON s.task_id = t.id
@@ -605,6 +613,10 @@ impl Database {
                 conversion_state: row.get(9)?,
                 conversion_error: row.get(10)?,
                 segment_output: row.get(11)?,
+                // An unreadable optional snapshot must not hide the recording.
+                recording_quality: row
+                    .get::<_, Option<String>>(12)?
+                    .and_then(|value| serde_json::from_str(&value).ok()),
                 segments: segment.into_iter().collect(),
             });
         }
@@ -617,6 +629,16 @@ impl Database {
             rusqlite::params![room_id, trigger],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn save_recording_quality(&self, id: i64, quality: &RecordingQuality) -> Result<()> {
+        let json = serde_json::to_string(quality)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.conn.execute(
+            "UPDATE record_tasks SET recording_quality = ?2 WHERE id = ?1",
+            rusqlite::params![id, json],
+        )?;
+        Ok(())
     }
 
     pub fn link_recovery(&self, task_id: i64, previous: i64) -> Result<()> {
@@ -1103,6 +1125,7 @@ mod tests {
         assert_eq!(room.auto_record_revision, 0);
         let task = db.get_task(1).expect("read migrated task");
         assert_eq!(task.trigger, "manual");
+        assert!(task.recording_quality.is_none());
         assert_eq!(task.conversion_state, "idle");
         assert_eq!(task.conversion_error, None);
 

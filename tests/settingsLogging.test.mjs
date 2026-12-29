@@ -72,6 +72,7 @@ async function settingsFixture(overrides = {}, logOverrides = {}, autostartCapab
       setup(_, { slots, attrs }) {
         return () => vue.h('div', {
           'aria-label': attrs['aria-label'],
+          'data-option': name === 'el-option' ? attrs.label : undefined,
           'aria-disabled': attrs.disabled === undefined ? undefined : String(attrs.disabled),
         }, [slots.default?.(), slots.footer?.()])
       },
@@ -80,6 +81,25 @@ async function settingsFixture(overrides = {}, logOverrides = {}, autostartCapab
   const html = await renderToString(app)
   return { state, html, store, saved, opened, errors, commands, successes, visibility }
 }
+
+test('video codec follows quality, defaults to auto and persists all three modes', async () => {
+  const { state, html, saved } = await settingsFixture({ quality: 'HD1' })
+  assert.match(html, /画质偏好.*视频编码偏好.*自动录制/s)
+  assert.match(html, /data-option="自动".*data-option="优先 H.265".*data-option="仅 H.264"/s)
+  assert.equal(state.form.video_codec, 'auto')
+  for (const mode of ['prefer_h265', 'h264_only', 'auto']) {
+    state.form.video_codec = mode
+    await state.onSave()
+    assert.equal(saved.at(-1).video_codec, mode)
+    assert.equal(saved.at(-1).quality, 'HD1')
+    const reopened = await settingsFixture(saved.at(-1))
+    assert.equal(reopened.state.form.video_codec, mode)
+    if (mode === 'h264_only') assert.match(reopened.html, /不会开录/)
+    else assert.match(reopened.html, mode === 'auto' ? /分辨率相同时优先 H.264/ : /分辨率相同时优先 H.265/)
+  }
+  const invalid = await settingsFixture({ video_codec: 'other' })
+  assert.equal(invalid.state.form.video_codec, 'auto')
+})
 
 test('the settings panel drops the legacy browser cookie on save', async () => {
   const { state, html, saved } = await settingsFixture({ cookie: 'sessionid=legacy', proxy: 'http://localhost:8080' })

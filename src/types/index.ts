@@ -21,6 +21,24 @@ export interface LiveRoom {
   last_schedule_trigger_date: string | null
 }
 
+export interface Resolution {
+  width: number
+  height: number
+}
+
+export type AdvertisedResolution = 'not_provided' | 'unknown' | { known: Resolution }
+
+export interface RecordingQuality {
+  requested_quality: string
+  selected_tier: string | null
+  highest_tier: string | null
+  video_codec: AppSettings['video_codec']
+  codec_resolutions: { h264: AdvertisedResolution; h265: AdvertisedResolution } | null
+  source: Resolution | null
+  attempts: number
+  video: { resolution: Resolution; codec: string; fps: number | null } | null
+}
+
 export interface RecordTask {
   id: number
   room_id: number
@@ -33,6 +51,7 @@ export interface RecordTask {
   file_size: number | null
   trigger: 'manual' | 'auto'
   recovery_from_task_id: number | null
+  recording_quality: RecordingQuality | null
   segment_output: { file_prefix: string; output_pattern: string; manifest_path: string; duration_secs: number } | null
   segments: RecordSegment[]
 }
@@ -55,6 +74,7 @@ export interface AppSettings {
   close_behavior: 'exit' | 'tray'
   proxy: string
   quality: string
+  video_codec: 'auto' | 'prefer_h265' | 'h264_only'
   recordings_dir: string
   organize_recordings_by_anchor: boolean
   db_path: string
@@ -118,7 +138,7 @@ export interface UpdateInfo {
 export interface RecordingStatusChanged {
   task: RecordTask
   room: LiveRoom | null
-  reason: 'finalizing' | 'manual_stop' | 'stream_ended' | 'interrupted' | 'failed' | 'auto_started' | 'conversion_started' | 'conversion_finished' | 'recovery_started'
+  reason: 'finalizing' | 'manual_stop' | 'stream_ended' | 'interrupted' | 'failed' | 'auto_started' | 'conversion_started' | 'conversion_finished' | 'recovery_started' | 'quality_detected'
   message: string | null
 }
 

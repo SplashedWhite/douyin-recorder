@@ -1,3 +1,4 @@
+use crate::recording_quality::VideoStream;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::process::{ExitStatus, Stdio};
@@ -254,6 +255,7 @@ impl Recorder {
             settings,
             segments,
             None,
+            |_| {},
             on_exit,
         )
     }
@@ -267,6 +269,7 @@ impl Recorder {
         settings: &crate::settings::AppSettings,
         segments: Option<&crate::segments::SegmentOutput>,
         deadline: Option<tokio::time::Instant>,
+        on_video: impl FnOnce(Option<VideoStream>) + Send + 'static,
         on_exit: F,
     ) -> Result<(), String>
     where
@@ -291,8 +294,9 @@ impl Recorder {
         cmd.args([
             "-y",
             "-stdin",
+            "-hide_banner",
             "-loglevel",
-            "warning",
+            "level+info",
             "-nostats",
             "-progress",
             "pipe:1",
@@ -370,10 +374,24 @@ impl Recorder {
         let stdin = child.stdin.take();
         let progress = Arc::new(Mutex::new(MediaProgress::default()));
         let progress_reader = progress.clone();
+        let (frame_tx, frame_rx) = oneshot::channel();
         let progress_task = child.stdout.take().map(|stdout| {
             tokio::spawn(async move {
+                let mut first_frame = Some(frame_tx);
+                let mut has_video = false;
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if first_frame.is_some() {
+                        if let Some(frames) = line.strip_prefix("frame=") {
+                            has_video = true;
+                            if frames.trim().parse::<u64>().is_ok_and(|n| n > 0) {
+                                let _ = first_frame.take().unwrap().send(());
+                            }
+                        } else if !has_video && line.starts_with("progress=") {
+                            // Audio-only output has no frame counter.
+                            first_frame = None;
+                        }
+                    }
                     if let Some(time) = line
                         .strip_prefix("out_time_us=")
                         .and_then(|s| s.parse::<u64>().ok())
@@ -384,10 +402,25 @@ impl Recorder {
             })
         });
 
+        let (video_tx, video_rx) = oneshot::channel();
         let stderr_task = child
             .stderr
             .take()
-            .map(|stderr| tokio::spawn(read_stderr_tail(stderr)));
+            .map(|stderr| tokio::spawn(read_stderr_tail(stderr, video_tx)));
+
+        // The two pipes may be read out of order. Only advertise a stream
+        // after FFmpeg reports writing video. Never block either pipe on SQL.
+        let video_task = tokio::spawn(async move {
+            let video = if frame_rx.await.is_ok() {
+                tokio::time::timeout(Duration::from_secs(2), video_rx)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            on_video(video);
+        });
 
         let (stop_tx, mut stop_rx) = oneshot::channel();
         let (completion_tx, completion_rx) = watch::channel(None);
@@ -430,6 +463,8 @@ impl Recorder {
                     .unwrap_or_else(|error| vec![format!("读取 FFmpeg 错误输出失败: {error}")]);
             }
 
+            // Short recordings can finish before the first periodic progress update.
+            let _ = video_task.await;
             let result = finish_recording(logger.as_deref(), task_id, exit, on_exit).await;
 
             if let Ok(mut records) = active_records.lock() {
@@ -568,8 +603,13 @@ impl Recorder {
     }
 }
 
-async fn read_stderr_tail(reader: impl AsyncRead + Unpin) -> Vec<String> {
+async fn read_stderr_tail(
+    reader: impl AsyncRead + Unpin,
+    video_tx: oneshot::Sender<VideoStream>,
+) -> Vec<String> {
     let mut reader = BufReader::new(reader);
+    let mut video_tx = Some(video_tx);
+    let mut output = false;
     let mut tail = VecDeque::with_capacity(STDERR_TAIL_LINES);
     let mut bytes = Vec::new();
     loop {
@@ -585,6 +625,28 @@ async fn read_stderr_tail(reader: impl AsyncRead + Unpin) -> Vec<String> {
             ),
             Err(error) => (format!("读取 FFmpeg 错误输出失败: {error}"), true),
         };
+        // With level+info the diagnostic tail must still contain only warnings
+        // and errors. In particular, input URLs and metadata stay out of it.
+        if let Some(info) = line.strip_prefix("[info] ") {
+            if info.starts_with("Output #0,") {
+                output = true;
+            } else if output && video_tx.is_some() {
+                if let Some(video) = VideoStream::parse(info) {
+                    let _ = video_tx.take().unwrap().send(video);
+                }
+            }
+            continue;
+        }
+        if line.contains("] [info] ") {
+            continue;
+        }
+        if !failed
+            && !["[warning]", "[error]", "[fatal]", "[panic]"]
+                .iter()
+                .any(|level| line.contains(level))
+        {
+            continue;
+        }
         if tail.len() == STDERR_TAIL_LINES {
             tail.pop_front();
         }
@@ -947,17 +1009,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detect_only_the_output_video_and_keep_info_out_of_diagnostics() {
+        let input = concat!(
+            "[info] Input #0, flv, from 'https://example.invalid/private':\n",
+            "[info]   Stream #0:0: Video: h264, yuv420p, 960x720, 30 fps\n",
+            "[segment @ 0x123] [info] Opening 'private[warning].flv' for writing\n",
+            "[info] Output #0, segment, to 'out_%d.flv':\n",
+            "[info]   Stream #0:0: Audio: aac, 48000 Hz, stereo\n",
+            "[info]   Stream #0:1: Video: hevc (Main), yuv420p(tv, bt709), 1080x1920 [SAR 1:1 DAR 9:16], q=2-31, 29.97 fps, 30 tbr\r\n",
+            "[http @ 0x123] [warning] retry\n",
+            "[error] failed\n",
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tail = super::read_stderr_tail(input.as_bytes(), tx).await;
+        assert_eq!(tail, ["[http @ 0x123] [warning] retry", "[error] failed"]);
+        let video = rx.await.unwrap();
+        assert_eq!(video.codec, "H.265");
+        assert_eq!(
+            (video.resolution.width, video.resolution.height),
+            (1080, 1920)
+        );
+        assert_eq!(video.fps, Some(29.97));
+    }
+
+    #[tokio::test]
     async fn last_fifty_lines_are_saved_before_a_failing_finalizer() {
         let dir = tempfile::tempdir().unwrap();
         let logger = crate::recording_log::RecordingLogger::new(dir.path().into());
         let mut input = b"invalid utf8 \xff\n".to_vec();
         for index in 0..60 {
-            input.extend_from_slice(format!("错误 {index}\r\n").as_bytes());
+            input.extend_from_slice(format!("[error] 错误 {index}\r\n").as_bytes());
         }
-        let tail = super::read_stderr_tail(input.as_slice()).await;
+        let tail =
+            super::read_stderr_tail(input.as_slice(), tokio::sync::oneshot::channel().0).await;
         assert_eq!(tail.len(), 50);
-        assert_eq!(tail.first().unwrap(), "错误 10");
-        assert_eq!(tail.last().unwrap(), "错误 59");
+        assert_eq!(tail.first().unwrap(), "[error] 错误 10");
+        assert_eq!(tail.last().unwrap(), "[error] 错误 59");
         let exit = super::RecordingExit {
             manually_stopped: false,
             status_success: false,

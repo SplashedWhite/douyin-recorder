@@ -19,6 +19,7 @@ mod recording_files;
 mod recording_health;
 mod recording_log;
 mod recording_paths;
+mod recording_quality;
 mod recovery;
 mod recovery_runtime;
 mod segment_runtime;
@@ -791,7 +792,7 @@ async fn start_record_from_info_inner(
     }
     if info.stream_url.is_empty() {
         return Err(StartRecordError::Transient(
-            "直播流地址为空，稍后重新检查".to_string(),
+            info.missing_stream_message().into(),
         ));
     }
     let recordings_dir = recording_paths::prepare_directory(&app_settings, &db, &mut room)
@@ -834,7 +835,8 @@ async fn start_record_from_info_inner(
         json!({"platform_room_id": room.room_id, "trigger": trigger, "mode": room.auto_monitor_mode,
             "recovery_id": recovery.map(|(ticket, _)| ticket.id),
             "recovery_from_task_id": recovery.map(|(_, previous)| previous),
-            "quality": app_settings.quality, "segmented": segment_output.is_some(),
+            "quality": settings::normalize_quality(&info.requested_quality), "video_codec": info.video_codec, "stream_quality": info.stream_quality,
+            "quality_rechecks": info.quality_rechecks, "segmented": segment_output.is_some(),
             "segment_duration_minutes": app_settings.segment_duration_minutes, "output_path": output_str,
             "ffmpeg_reconnect_enabled": app_settings.ffmpeg_reconnect_enabled,
             "ffmpeg_rw_timeout_secs": app_settings.ffmpeg_rw_timeout_secs,
@@ -910,6 +912,8 @@ async fn start_record_from_info_inner(
             }
             return Err("已到最长恢复时间，未启动新进程".into());
         }
+        let quality_app = app.clone();
+        let mut quality = recording_quality::RecordingQuality::new(info);
         let result = state.recorder.start_record_before(
             task_id,
             &info.stream_url,
@@ -917,6 +921,10 @@ async fn start_record_from_info_inner(
             &app_settings,
             segment_output.as_ref(),
             recovery.map(|(ticket, _)| ticket.deadline),
+            move |video| {
+                quality.video = video;
+                quality.publish(&quality_app, task_id);
+            },
             move |exit| {
                 recovery_runtime::recording_exit(
                     exit_app,

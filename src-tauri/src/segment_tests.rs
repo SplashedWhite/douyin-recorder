@@ -248,19 +248,36 @@ async fn live_segmentation_keeps_recording_during_conversion_and_flushes_stop() 
     std::fs::create_dir_all(Path::new(&output.manifest_path).parent().unwrap()).unwrap();
     let recorder = Recorder::new(ffmpeg().to_string_lossy().into_owned());
     let (sender, receiver) = tokio::sync::oneshot::channel();
+    let (quality_tx, quality_rx) = tokio::sync::oneshot::channel();
     recorder
-        .start_record_with_segments(
+        .start_record_before(
             1,
             &url,
             &output.path(1),
             &crate::settings::AppSettings::default(),
             Some(&output),
+            None,
+            move |video| {
+                let _ = quality_tx.send(video);
+            },
             move |exit| async move {
                 let _ = sender.send(exit);
                 Ok(())
             },
         )
         .unwrap();
+    let video = tokio::time::timeout(Duration::from_secs(15), quality_rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(recorder.is_active(1));
+    assert_eq!(video.codec, "H.264");
+    assert_eq!(
+        (video.resolution.width, video.resolution.height),
+        (320, 180)
+    );
+    assert_eq!(video.fps, Some(30.0));
     let db = Database::new(&dir.path().join("state.db")).unwrap();
     let room = db
         .add_room_full("douyin", "1", "主播", "", "", "", true)

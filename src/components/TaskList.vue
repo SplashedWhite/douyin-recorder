@@ -40,6 +40,8 @@
                 <span class="badge-dot"></span>
                 {{ getStatusText(task.status, task.conversionState) }}
               </span>
+              <TaskQuality v-if="task.recording_quality" :quality="task.recording_quality" />
+              <span v-else-if="task.status === 'recording'" class="task-time">画质检测中…</span>
               <span v-if="task.trigger === 'auto'" class="task-trigger-badge">自动</span>
               <span v-if="task.recovery_from_task_id != null" class="task-trigger-badge" :title="`接续任务 ${task.recovery_from_task_id}`">断流恢复</span>
               <span v-if="task.segmentIndex" class="task-trigger-badge">第 {{ task.segmentIndex }} 段</span>
@@ -108,6 +110,7 @@ import { Delete, VideoPause, FolderOpened, Folder, Switch } from '@element-plus/
 import { invoke } from '@tauri-apps/api/core'
 import type { RecordSegment } from '../types'
 import { recordingRows, type TaskRow } from '../utils/recordingRows'
+import TaskQuality from './TaskQuality.vue'
 
 const store = useRecorderStore()
 const { tasks: sessions, settings } = storeToRefs(store)
@@ -395,7 +398,8 @@ async function deleteTask(task: TaskRow) {
 .task-header-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 5px 8px;
   margin-bottom: 3px;
 }
 

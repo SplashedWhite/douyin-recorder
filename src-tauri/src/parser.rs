@@ -1,13 +1,17 @@
 use reqwest::header::{HeaderMap, HeaderValue, COOKIE, REFERER, USER_AGENT};
 use serde::Deserialize;
-use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::recording_log::RecordingLogger;
-use crate::settings::{normalize_quality, AppSettings};
+use crate::settings::{normalize_quality, AppSettings, VideoCodecPreference};
+
+mod origin;
+mod quality;
+pub(crate) use quality::{CodecResolutions, Resolution};
+use quality::{StreamQuality, StreamUrl};
 
 const DOUYIN_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const SESSION_TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -87,7 +91,7 @@ impl ApiTrace {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LiveInfo {
     pub platform: String,
     pub room_id: String,
@@ -97,6 +101,21 @@ pub struct LiveInfo {
     pub avatar_url: String,
     pub is_live: bool,
     pub stream_url: String,
+    pub requested_quality: String,
+    pub video_codec: VideoCodecPreference,
+    pub stream_quality: StreamQuality,
+    pub quality_rechecks: usize,
+    pub(crate) broadcast_id: Option<String>,
+}
+
+impl LiveInfo {
+    pub fn missing_stream_message(&self) -> &'static str {
+        if self.video_codec == VideoCodecPreference::H264Only {
+            "未找到标明为 H.264 的可用视频流，请稍后重试或更改视频编码偏好"
+        } else {
+            "直播流地址为空，稍后重新检查"
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +177,8 @@ struct ClientSession {
 
 pub struct DouyinParser {
     session: Mutex<Option<Arc<ClientSession>>>,
+    // Serialize optional quality checks independently of regular room requests.
+    quality_cooldown: Mutex<Option<tokio::time::Instant>>,
     auto_slots: Semaphore,
     manual_slots: Semaphore,
     verification_slots: Semaphore,
@@ -170,6 +191,7 @@ impl DouyinParser {
     pub fn new() -> Self {
         Self {
             session: Mutex::new(None),
+            quality_cooldown: Mutex::new(None),
             auto_slots: Semaphore::new(AUTO_CHECK_CONCURRENCY),
             manual_slots: Semaphore::new(2),
             verification_slots: Semaphore::new(2),
@@ -243,6 +265,12 @@ impl DouyinParser {
         mut ticket: Option<&mut crate::recovery::Ticket>,
     ) -> Result<LiveInfo, ParseError> {
         let room_id = extract_room_id(url)?;
+        let recording = ticket.is_some()
+            || matches!(
+                source,
+                RequestSource::ManualStart | RequestSource::AutoCheck
+            );
+        let origin_recording = recording && normalize_quality(&settings.quality) == "ORIGIN";
         // A bulk refresh cannot consume the slots needed to recover a live recording.
         let slots = match source {
             RequestSource::AutoCheck => &self.auto_slots,
@@ -292,6 +320,8 @@ impl DouyinParser {
                     &session,
                     &room_id,
                     &settings.quality,
+                    settings.video_codec,
+                    recording,
                     room_api_url,
                     &mut trace,
                 )
@@ -318,6 +348,23 @@ impl DouyinParser {
                 ));
             }
             match result {
+                Ok(mut info)
+                    if origin_recording
+                        && info.is_live
+                        && !info.stream_url.is_empty()
+                        && info.stream_quality.needs_recheck() =>
+                {
+                    self.recheck_origin(
+                        &mut info,
+                        &requested_session.expect("successful request has a session"),
+                        source,
+                        attempt + 1,
+                        (session_url, room_api_url),
+                        ticket,
+                    )
+                    .await?;
+                    return Ok(info);
+                }
                 Err(error)
                     if requested_session.is_some()
                         && ticket.as_ref().is_none_or(|t| t.usable())
@@ -375,10 +422,14 @@ struct ApiResponse {
 #[derive(Debug, Deserialize)]
 struct ApiData {
     data: Vec<RoomData>,
+    // An absent or malformed alternate stream must not break a valid room.
+    web_stream_url: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RoomData {
+    id_str: Option<serde_json::Value>,
+    id: Option<serde_json::Value>,
     status: Option<i64>,
     title: Option<String>,
     owner: Option<Owner>,
@@ -401,16 +452,6 @@ struct AvatarThumb {
 #[derive(Debug, Deserialize)]
 struct Cover {
     url_list: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct StreamUrl {
-    #[serde(rename = "flv_pull_url")]
-    flv_pull_url: Option<serde_json::Value>,
-    #[serde(rename = "hls_pull_url_map")]
-    hls_pull_url_map: Option<serde_json::Value>,
-    // Keep optional SDK fields untyped so malformed SDK data cannot break legacy streams.
-    live_core_sdk_data: Option<serde_json::Value>,
 }
 
 pub(crate) fn extract_room_id(url: &str) -> Result<String, ParseError> {
@@ -510,6 +551,8 @@ async fn request_room(
     session: &ClientSession,
     room_id: &str,
     quality: &str,
+    video_codec: VideoCodecPreference,
+    recording: bool,
     room_api_url: &str,
     trace: &mut Option<ApiTrace>,
 ) -> Result<LiveInfo, ParseError> {
@@ -528,13 +571,16 @@ async fn request_room(
             .map_err(|_| ParseError::new("直播间会话标识 ttwid 格式无效"))?,
     );
 
-    let api_url = format!(
+    let mut api_url = format!(
         "{}?aid=6383&app_name=douyin_web\
         &live_id=1&device_platform=web&language=zh-CN&enter_from=web_live\
         &cookie_enabled=true&browser_language=zh-CN&browser_platform=Win32\
         &browser_name=Chrome&browser_version=120&web_rid={}",
         room_api_url, room_id
     );
+    if recording && video_codec != VideoCodecPreference::H264Only {
+        api_url.push_str("&is_need_double_stream=true");
+    }
 
     let response = session
         .client
@@ -567,7 +613,7 @@ async fn request_room(
         }
     };
     let parsed = if status.is_success() {
-        parse_room_response_with_conclusion(&body, room_id, quality)
+        parse_room_response_with_conclusion(&body, room_id, quality, video_codec)
     } else {
         Err(ParseError::http(status))
     };
@@ -582,13 +628,15 @@ async fn request_room(
 
 #[cfg(test)]
 fn parse_room_response(body: &str, room_id: &str, quality: &str) -> Result<LiveInfo, ParseError> {
-    parse_room_response_with_conclusion(body, room_id, quality).map(|(info, _)| info)
+    parse_room_response_with_conclusion(body, room_id, quality, VideoCodecPreference::Auto)
+        .map(|(info, _)| info)
 }
 
 fn parse_room_response_with_conclusion(
     body: &str,
     room_id: &str,
     quality: &str,
+    video_codec: VideoCodecPreference,
 ) -> Result<(LiveInfo, &'static str), ParseError> {
     let preview: String = body.chars().take(100).collect();
     let api_response: ApiResponse = match serde_json::from_str(body) {
@@ -607,12 +655,7 @@ fn parse_room_response_with_conclusion(
                     LiveInfo {
                         platform: "douyin".to_string(),
                         room_id: room_id.to_string(),
-                        anchor_name: String::new(),
-                        room_title: String::new(),
-                        cover_url: String::new(),
-                        avatar_url: String::new(),
-                        is_live: false,
-                        stream_url: String::new(),
+                        ..Default::default()
                     },
                     "room has finished 明确下播",
                 ));
@@ -661,11 +704,20 @@ fn parse_room_response_with_conclusion(
         .and_then(|avatar| avatar.url_list.as_ref())
         .and_then(|urls| urls.first().cloned())
         .unwrap_or_default();
-    let stream_url = room
-        .stream_url
-        .as_ref()
-        .map(|stream_url| get_best_stream_url(stream_url, quality))
-        .unwrap_or_default();
+    let (stream_url, stream_quality) = quality::select_stream(
+        room.stream_url.as_ref(),
+        api_response.data.web_stream_url,
+        quality,
+        video_codec,
+    );
+    let broadcast_id = [room.id_str, room.id]
+        .into_iter()
+        .flatten()
+        .find_map(|id| match id {
+            serde_json::Value::String(value) if !value.is_empty() => Some(value),
+            serde_json::Value::Number(value) => Some(value.to_string()),
+            _ => None,
+        });
 
     Ok((
         LiveInfo {
@@ -677,6 +729,11 @@ fn parse_room_response_with_conclusion(
             avatar_url,
             is_live,
             stream_url,
+            requested_quality: normalize_quality(quality).to_owned(),
+            video_codec,
+            stream_quality,
+            quality_rechecks: 0,
+            broadcast_id,
         },
         if is_live {
             "房间状态显示直播中"
@@ -686,71 +743,15 @@ fn parse_room_response_with_conclusion(
     ))
 }
 
+#[cfg(test)]
 fn get_best_stream_url(stream_url: &StreamUrl, preferred: &str) -> String {
-    // Descending quality; preserve the four existing settings values.
-    const QUALITIES: [(&str, &str); 5] = [
-        ("ORIGIN", "origin"),
-        ("FULL_HD1", "uhd"),
-        ("HD1", "hd"),
-        ("SD2", "sd"),
-        ("SD1", "ld"),
-    ];
-    let preferred = normalize_quality(preferred);
-    let preferred_index = QUALITIES
-        .iter()
-        .position(|(quality, _)| *quality == preferred)
-        .unwrap_or(0);
-    let sdk_stream_data = stream_url
-        .live_core_sdk_data
-        .as_ref()
-        .and_then(|value| value.get("pull_data"))
-        .and_then(|value| value.get("stream_data"))
-        .and_then(|value| match value {
-            serde_json::Value::String(json) => serde_json::from_str::<serde_json::Value>(json)
-                .ok()
-                .map(Cow::Owned),
-            serde_json::Value::Object(_) => Some(Cow::Borrowed(value)),
-            _ => None,
-        });
-
-    // Try the requested tier and lower tiers before the nearest higher tier.
-    for &(quality, sdk_key) in QUALITIES[preferred_index..]
-        .iter()
-        .chain(QUALITIES[..preferred_index].iter().rev())
-    {
-        let sdk_main = sdk_stream_data
-            .as_deref()
-            .and_then(|value| value.get("data"))
-            .and_then(|value| value.get(sdk_key))
-            .and_then(|value| value.get("main"));
-        let candidates = [
-            sdk_main.and_then(|value| value.get("flv")),
-            sdk_main.and_then(|value| value.get("hls")),
-            stream_url
-                .flv_pull_url
-                .as_ref()
-                .and_then(|value| value.get(quality)),
-            stream_url
-                .hls_pull_url_map
-                .as_ref()
-                .and_then(|value| value.get(quality)),
-        ];
-        if let Some(url) = candidates
-            .into_iter()
-            .flatten()
-            .filter_map(|value| value.as_str())
-            .map(str::trim)
-            .find(|url| !url.is_empty())
-        {
-            return url.to_string();
-        }
-    }
-
-    String::new()
+    stream_url.select(preferred, VideoCodecPreference::Auto).0
 }
 
 #[cfg(test)]
 mod tests {
+    mod origin;
+
     use super::{
         get_best_stream_url, parse_room_response, should_refresh_session, ParseError, StreamUrl,
         DOUYIN_SESSION_REJECTED_STATUS,
@@ -1596,10 +1597,16 @@ mod tests {
                 ("SD2", "https://example.com/high"),
                 ("SD1", "https://example.com/standard"),
             ] {
+                let (url, spec) = streams.select(quality, super::VideoCodecPreference::Auto);
+                assert_eq!(url, expected, "{transport}/{quality}");
+                assert_eq!(spec.highest_tier, Some("FULL_HD1"));
                 assert_eq!(
-                    get_best_stream_url(&streams, quality),
-                    expected,
-                    "{transport}/{quality}"
+                    spec.selected_tier(),
+                    Some(if quality == "ORIGIN" {
+                        "FULL_HD1"
+                    } else {
+                        quality
+                    })
                 );
             }
         }
@@ -1624,18 +1631,23 @@ mod tests {
                 }
             }
             for (quality, order) in orders {
-                let expected = order
-                    .iter()
-                    .find(|tier| data["data"].get(**tier).is_some())
+                let selected = order.iter().find(|tier| data["data"].get(**tier).is_some());
+                let expected = selected
                     .map(|tier| format!("https://example.com/{tier}.flv"))
                     .unwrap_or_default();
                 let streams = parse_streams(json!({
                     "live_core_sdk_data": {"pull_data": {"stream_data": data}}
                 }));
+                let (url, spec) = streams.select(quality, super::VideoCodecPreference::Auto);
+                assert_eq!(url, expected, "mask={mask}, {quality}");
+                let code = |key: &&str| orders[tiers.iter().position(|t| t == key).unwrap()].0;
+                assert_eq!(spec.selected_tier(), selected.map(code));
                 assert_eq!(
-                    get_best_stream_url(&streams, quality),
-                    expected,
-                    "mask={mask}, {quality}"
+                    spec.highest_tier,
+                    tiers
+                        .iter()
+                        .find(|key| data["data"].get(**key).is_some())
+                        .map(code)
                 );
             }
         }

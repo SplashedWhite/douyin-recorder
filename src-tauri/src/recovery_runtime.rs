@@ -269,7 +269,7 @@ async fn recover(
                         }
                     }
                 } else {
-                    error = Some("直播中，但接口没有返回可用地址".into());
+                    error = Some(info.missing_stream_message().into());
                 }
             }
             Err(failure) => {

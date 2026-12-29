@@ -56,6 +56,26 @@
         <div class="quality-note">
           优先录制所选画质，不可用时自动选择其他档位。实际清晰度由直播间提供。
         </div>
+        <div v-if="form.quality === 'ORIGIN'" class="quality-note">
+          主播推流高于 720p、可用画质仍不超过 720p 时，开录前最多再查 2 次，共等待最多 3 秒。
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <div class="section-header">
+          <span class="section-label">视频编码偏好</span>
+        </div>
+        <el-select v-model="form.video_codec" aria-label="视频编码偏好" size="large" style="width: 100%">
+          <el-option label="自动" value="auto" />
+          <el-option label="优先 H.265" value="prefer_h265" />
+          <el-option label="仅 H.264" value="h264_only" />
+        </el-select>
+        <div v-if="form.video_codec === 'h264_only'" class="quality-note">
+          只录制标明为 H.264 的视频流。可能降低分辨率，找不到符合条件的流时不会开录。
+        </div>
+        <div v-else class="quality-note">
+          在所选画质下优先选分辨率更高的流，分辨率相同时优先 {{ form.video_codec === 'prefer_h265' ? 'H.265' : 'H.264' }}。播放 H.265 录像需支持 HEVC，转为 MP4 也会保留原编码。
+        </div>
       </div>
 
       <div class="settings-section">
@@ -438,6 +458,7 @@ const form = reactive({
   close_behavior: 'exit' as AppSettings['close_behavior'],
   proxy: '',
   quality: DEFAULT_QUALITY,
+  video_codec: 'auto' as AppSettings['video_codec'],
   recordings_dir: '',
   organize_recordings_by_anchor: false,
   auto_convert_mp4: false,
@@ -478,6 +499,8 @@ async function onOpen() {
   form.close_behavior = store.settings.close_behavior ?? 'exit'
   form.proxy = store.settings.proxy
   form.quality = normalizeQuality(store.settings.quality)
+  const codec = store.settings.video_codec
+  form.video_codec = codec === 'prefer_h265' || codec === 'h264_only' ? codec : 'auto'
   form.recordings_dir = store.settings.recordings_dir || ''
   form.organize_recordings_by_anchor = store.settings.organize_recordings_by_anchor ?? false
   migrationTarget.value = ''

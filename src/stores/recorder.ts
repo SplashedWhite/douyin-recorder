@@ -5,6 +5,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { ElMessage } from 'element-plus'
 import { DEFAULT_QUALITY } from '../constants/quality'
 import { newerRecovery } from '../utils/recovery'
+import { isQualityLimited, qualityWarning } from '../utils/recordingQuality'
 import type {
   LiveRoom,
   AutoMonitorMode,
@@ -41,6 +42,7 @@ export const useRecorderStore = defineStore('recorder', () => {
     close_behavior: 'exit',
     proxy: '',
     quality: DEFAULT_QUALITY,
+    video_codec: 'auto',
     recordings_dir: '',
     organize_recordings_by_anchor: false,
     db_path: '',
@@ -80,6 +82,9 @@ export const useRecorderStore = defineStore('recorder', () => {
     if (index === -1) {
       tasks.value.unshift(task)
     } else {
+      // A fast FFmpeg process can publish its output before start_record
+      // returns. Older snapshots must not erase this immutable measurement.
+      task.recording_quality ??= tasks.value[index].recording_quality
       tasks.value[index] = task
     }
   }
@@ -129,6 +134,21 @@ export const useRecorderStore = defineStore('recorder', () => {
     }
     if (!unlistenRecordingStatus) {
       unlistenRecordingStatus = await listen<RecordingStatusChanged>('recording-status-changed', ({ payload }) => {
+        if (payload.reason === 'quality_detected') {
+          const task = payload.task
+          const current = tasks.value.find(item => item.id === task.id)
+          if (current?.recording_quality) return
+          if (current) current.recording_quality = task.recording_quality
+          else upsertTask(task)
+          if ((current ?? task).status !== 'recording') return
+          const previous = task.recovery_from_task_id == null ? null :
+            tasks.value.find(item => item.id === task.recovery_from_task_id)
+          if (isQualityLimited(previous?.recording_quality)) return
+          const room = rooms.value.find(item => item.id === task.room_id)
+          const warning = qualityWarning(room?.anchor_name || room?.room_id || `任务 #${task.id}`, task.recording_quality)
+          if (warning) ElMessage.warning(warning)
+          return
+        }
         upsertTask(payload.task)
         if (payload.room) upsertRoom(payload.room)
         if (!payload.message) return
@@ -281,7 +301,10 @@ export const useRecorderStore = defineStore('recorder', () => {
   async function loadTasks() {
     try {
       const result = await invoke<RecordTask[]>('get_tasks')
-      tasks.value = result || []
+      const current = new Map(tasks.value.map(task => [task.id, task.recording_quality]))
+      tasks.value = (result || []).map(task => ({
+        ...task, recording_quality: task.recording_quality ?? current.get(task.id) ?? null,
+      }))
     } catch (e) {
       console.error('加载任务失败:', e)
     }

@@ -25,6 +25,23 @@ where
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum VideoCodecPreference {
+    #[default]
+    Auto,
+    PreferH265,
+    H264Only,
+}
+
+fn deserialize_video_codec<'de, D>(deserializer: D) -> Result<VideoCodecPreference, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CloseBehavior {
     #[default]
     Exit,
@@ -37,6 +54,8 @@ pub struct AppSettings {
     pub proxy: String,
     #[serde(deserialize_with = "deserialize_quality")]
     pub quality: String,
+    #[serde(deserialize_with = "deserialize_video_codec")]
+    pub video_codec: VideoCodecPreference,
     pub recordings_dir: String,
     pub organize_recordings_by_anchor: bool,
     pub db_path: String,
@@ -82,6 +101,7 @@ impl Default for AppSettings {
         AppSettings {
             proxy: String::new(),
             quality: DEFAULT_QUALITY.to_string(),
+            video_codec: VideoCodecPreference::Auto,
             recordings_dir: default_recordings,
             organize_recordings_by_anchor: false,
             db_path: String::new(),
@@ -501,6 +521,37 @@ mod tests {
             let saved: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved["quality"], "ORIGIN");
+        }
+    }
+
+    #[test]
+    fn video_codec_defaults_to_auto_and_round_trips_all_preferences() {
+        use super::VideoCodecPreference::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(load_settings_from(&path).unwrap().video_codec, Auto);
+        for content in [
+            r#"{"quality":"HD1"}"#,
+            r#"{"video_codec":null}"#,
+            r#"{"video_codec":"other"}"#,
+        ] {
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(load_settings_from(&path).unwrap().video_codec, Auto);
+        }
+        for (value, expected) in [
+            ("auto", Auto),
+            ("prefer_h265", PreferH265),
+            ("h264_only", H264Only),
+        ] {
+            let settings = AppSettings {
+                video_codec: expected,
+                ..Default::default()
+            };
+            save_settings_at(&settings, &path).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["video_codec"], value);
+            assert_eq!(load_settings_from(&path).unwrap().video_codec, expected);
         }
     }
 

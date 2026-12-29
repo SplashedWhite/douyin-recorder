@@ -206,6 +206,7 @@ impl Fixture {
             } else {
                 self.input.clone()
             },
+            ..Default::default()
         };
         start_record_from_info(
             self.app.handle(),
@@ -268,6 +269,118 @@ fn live() -> String {
 }
 fn offline() -> String {
     r#"{"data":{"message":"room has finished","prompts":"直播已结束"}}"#.into()
+}
+
+#[tokio::test]
+async fn manual_start_passes_the_upgraded_stream_to_ffmpeg_and_creates_one_task() {
+    // Only the higher quality reply references the real local media fixture.
+    let response = |resolution: &str, path: &str| {
+        json!({"data":{"data":[{"status":2,"stream_url":{
+            "extra":{"width":1920,"height":1080},
+            "live_core_sdk_data":{"pull_data":{"stream_data":{"data":{"origin":{
+                "main":{"flv":path,"sdk_params":{"resolution":resolution,"VCodec":"h264"}}
+            }}}}}
+        }}]}})
+        .to_string()
+        .replace("\"TEST_MEDIA_JSON\"", "TEST_MEDIA_JSON")
+    };
+    let f = Fixture::new(
+        false,
+        vec![
+            (200, response("1280x720", "nonexistent-720.flv")),
+            (200, response("1920x1080", "TEST_MEDIA_JSON")),
+            (200, offline()),
+        ],
+        Duration::ZERO,
+    )
+    .await;
+    let started = start_record(f.app.handle().clone(), f.app.state(), f.room)
+        .await
+        .unwrap();
+    f.idle().await;
+    let state = f.app.state::<AppState>();
+    let tasks = state.db.lock().unwrap().get_all_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].id, started.id);
+    assert_eq!(tasks[0].status, "completed");
+    assert!(tasks[0].file_size.unwrap() > 0);
+    // The API advertises 1080p but the local media is actually 320x180.
+    let quality = tasks[0].recording_quality.as_ref().unwrap();
+    assert_eq!(quality.requested_quality, "ORIGIN");
+    assert_eq!(quality.selected_tier.as_deref(), Some("ORIGIN"));
+    assert_eq!(quality.highest_tier.as_deref(), Some("ORIGIN"));
+    assert_eq!(
+        json!(quality.codec_resolutions),
+        json!({
+            "h264": {"known": {"width":1920, "height":1080}},
+            "h265": "not_provided"
+        })
+    );
+    assert_eq!(quality.source, parser::Resolution::new(1920, 1080));
+    assert_eq!(quality.attempts, 2);
+    let video = quality.video.as_ref().unwrap();
+    assert_eq!(video.codec, "H.264");
+    assert_eq!(
+        (video.resolution.width, video.resolution.height),
+        (320, 180)
+    );
+    assert_eq!(video.fps, Some(30.0));
+    assert_eq!(f.requests.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn actual_hevc_quality_survives_mp4_conversion_and_reopening_history() {
+    use std::os::windows::process::CommandExt;
+    let f = Fixture::with_settings(false, vec![(200, offline())], Duration::ZERO, |s| {
+        s.auto_convert_mp4 = true;
+    })
+    .await;
+    let generated = std::process::Command::new(resolve_ffmpeg_path())
+        .creation_flags(0x08000000)
+        .args([
+            "-nostdin",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1440x1080:rate=30000/1001",
+            "-frames:v",
+            "9",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "pools=2:log-level=error",
+            "-f",
+            "flv",
+        ])
+        .arg(&f.input)
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let task = f.start(true, false).await;
+    f.idle().await;
+    let db = Database::new(&f.dir.path().join("test.db")).unwrap();
+    let finished = db.get_task(task.id).unwrap();
+    assert_eq!(finished.status, "completed");
+    assert!(finished.file_path.unwrap().ends_with(".mp4"));
+    let quality = finished.recording_quality.unwrap();
+    assert_eq!(quality.source, None);
+    assert_eq!(quality.attempts, 1);
+    let video = quality.video.unwrap();
+    assert_eq!(video.codec, "H.265");
+    assert_eq!(
+        (video.resolution.width, video.resolution.height),
+        (1440, 1080)
+    );
+    assert_eq!(video.fps, Some(29.97));
 }
 
 #[tokio::test]
@@ -808,6 +921,11 @@ async fn eof_and_failed_process_restart_into_distinct_files_without_continuous_m
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].recovery_from_task_id, Some(first.id));
         assert_eq!(tasks[0].trigger, if automatic { "auto" } else { "manual" });
+        assert!(tasks[0].recording_quality.as_ref().unwrap().video.is_some());
+        assert_eq!(
+            tasks[1].recording_quality.as_ref().unwrap().video.is_none(),
+            bad_input
+        );
         assert_eq!(tasks[0].status, "completed");
         assert_eq!(
             tasks[1].status,

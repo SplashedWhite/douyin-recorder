@@ -33,6 +33,7 @@ test('open and reveal send only record IDs and an action, even when the displaye
   const calls = [], errors = []
   const dependencies = {
     vue, pinia: { storeToRefs: vue.toRefs }, '../utils/recordingRows': { recordingRows },
+    './TaskQuality.vue': {},
     '../stores/recorder': { useRecorderStore: () => store },
     '@element-plus/icons-vue': {},
     'element-plus': { ElMessage: { error: e => errors.push(e) } },
@@ -75,6 +76,17 @@ test('each segment is a row and stopping the active segment still addresses the 
   assert.equal(rows[1].status, 'finalizing')
   assert.equal(rows[1].conversionState, 'converting')
   assert.equal(task.status, 'recording')
+})
+
+test('single recordings and all segments keep their own session quality', () => {
+  const quality = { video: { codec: 'H.265', resolution: { width: 1440, height: 1080 } } }
+  const rows = recordingRows([
+    session({ recording_quality: quality, segments: [segment(1), segment(2, { status: 'recording' })] }),
+    session({ id: 43, segment_output: null, recording_quality: quality }),
+    session({ id: 44, status: 'completed', recording_quality: null }),
+  ])
+  assert.equal(rows.length, 4)
+  for (const row of rows) assert.equal(row.recording_quality, row.id === 44 ? null : quality)
 })
 
 test('single-file conversion locks file actions without keeping the room in finalization', () => {
