@@ -179,7 +179,7 @@ fn codec_maxima_distinguish_absent_codec_from_unknown_resolution() {
     let info = select_codec(&body, "ORIGIN", Auto);
     assert_eq!(
         json!(info.stream_quality.codec_resolutions),
-        json!({"h264":"unknown", "h265":"not_provided"})
+        json!({"h264":"unknown", "h265":"not_provided", "h264_origin_unmarked":true})
     );
     let data = &mut body["data"]["data"][0]["stream_url"]["live_core_sdk_data"]["pull_data"]
         ["stream_data"]["data"];
@@ -190,8 +190,161 @@ fn codec_maxima_distinguish_absent_codec_from_unknown_resolution() {
     assert_eq!(info.stream_url, "primary.flv");
     assert_eq!(
         json!(info.stream_quality.codec_resolutions),
-        json!({"h264":{"known":{"width":1280,"height":720}}, "h265":"not_provided"})
+        json!({"h264":{"known":{"width":1280,"height":720}}, "h265":"not_provided",
+            "h264_origin_unmarked":true})
     );
+}
+
+fn unmarked_avc(hevc: &str) -> Value {
+    let mut body = dual_stream("", hevc);
+    let group = &mut body["data"]["data"][0]["stream_url"];
+    group["extra"] = json!({"width":1920,"height":1080});
+    let data = &mut group["live_core_sdk_data"]["pull_data"]["stream_data"]["data"];
+    data["origin"]["main"]["sdk_params"] =
+        json!({"VCodec":"h264","resolution":"","vbitrate":5720000,"fps":60})
+            .to_string()
+            .into();
+    data["hd"] =
+        json!({"main":{"flv":"hd.flv","sdk_params":{"VCodec":264,"resolution":"1280x720"}}});
+    body
+}
+
+#[tokio::test]
+async fn unmarked_avc_origin_keeps_its_note_even_when_source_hevc_wins() {
+    let body = unmarked_avc("1920x1080");
+    for (video_codec, expected) in [
+        (Auto, "primary.flv"),
+        (PreferH265, "alternate.flv"),
+        (H264Only, "primary.flv"),
+    ] {
+        let (base, server) = mock_server(vec![
+            guest("a"),
+            mock_response(200, &body.to_string(), false),
+        ])
+        .await;
+        let settings = AppSettings {
+            video_codec,
+            ..Default::default()
+        };
+        let info = DouyinParser::new()
+            .parse_with_endpoints(ROOM, &settings, RequestSource::ManualStart, &base, &base)
+            .await
+            .unwrap();
+        assert_eq!(info.stream_url, expected);
+        assert_eq!(info.quality_rechecks, 0);
+        assert_eq!(server.await.unwrap().len(), 2);
+        let diagnostics = info.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.rounds.len(), 1);
+        let round = &diagnostics.rounds[0];
+        assert_eq!(round.selected_tier.as_deref(), Some("ORIGIN"));
+        assert!(round.codec_resolutions.h264_origin_unmarked);
+        assert!(!round.codec_resolutions.h265_origin_unmarked);
+        assert_eq!(
+            json!(round.codec_resolutions)["h264"]["known"]["height"],
+            720
+        );
+        assert_eq!(
+            round.codec_resolutions,
+            info.stream_quality.codec_resolutions
+        );
+        if video_codec == PreferH265 {
+            assert_eq!(round.codec.as_deref(), Some("hevc"));
+            assert_eq!(round.resolution, info.stream_quality.source);
+            assert!(round.reason.contains("按偏好选用"));
+            assert!(diagnostics.stop_reason.contains("已达到主播推流分辨率"));
+        } else {
+            assert_eq!(round.codec.as_deref(), Some("h264"));
+            assert_eq!(round.resolution, None);
+        }
+    }
+}
+
+#[test]
+fn unknown_avc_size_only_yields_to_a_confirmed_full_size_hevc_origin() {
+    for hevc in ["1280x720", "1440x1080", "", "bad"] {
+        assert_eq!(
+            select_codec(&unmarked_avc(hevc), "ORIGIN", PreferH265).stream_url,
+            "primary.flv"
+        );
+    }
+    let mut body = unmarked_avc("1080x1920");
+    assert_eq!(
+        select_codec(&body, "ORIGIN", PreferH265).stream_url,
+        "alternate.flv"
+    );
+    body["data"]["data"][0]["stream_url"]["extra"] = Value::Null;
+    assert_eq!(
+        select_codec(&body, "ORIGIN", PreferH265).stream_url,
+        "primary.flv"
+    );
+    body["data"]["web_stream_url"]["extra"] = json!({"width":1080,"height":1920});
+    assert_eq!(
+        select_codec(&body, "ORIGIN", PreferH265).stream_url,
+        "alternate.flv"
+    );
+
+    let mut body = unmarked_avc("1920x1080");
+    let web = &mut body["data"]["web_stream_url"]["live_core_sdk_data"]["pull_data"]["stream_data"];
+    *web = json!({"data":{"hd":{"main":{"flv":"fallback.flv","sdk_params":{"VCodec":265,"resolution":"1920x1080"}}}}});
+    assert_eq!(
+        select_codec(&body, "ORIGIN", PreferH265).stream_url,
+        "primary.flv"
+    );
+    assert_eq!(
+        select_codec(&body, "HD1", PreferH265).stream_url,
+        "fallback.flv"
+    );
+}
+
+#[test]
+fn origin_mark_requires_a_real_address_and_checks_both_sources_of_dimensions() {
+    let mut body = unmarked_avc("");
+    let group = &mut body["data"]["data"][0]["stream_url"]["live_core_sdk_data"]["pull_data"];
+    group["options"]["qualities"][0]["resolution"] = json!("1920x1080");
+    let offers = select_codec(&body, "ORIGIN", Auto)
+        .stream_quality
+        .codec_resolutions;
+    assert!(!offers.h264_origin_unmarked);
+    assert!(offers.h265_origin_unmarked);
+    let group = &mut body["data"]["data"][0]["stream_url"]["live_core_sdk_data"]["pull_data"];
+    group["stream_data"]["data"]["origin"]["main"]["flv"] = json!(" ");
+    group["options"]["qualities"][0]["resolution"] = json!("");
+    let offers = select_codec(&body, "ORIGIN", Auto)
+        .stream_quality
+        .codec_resolutions;
+    assert!(!offers.h264_origin_unmarked);
+    let old: crate::parser::CodecResolutions = serde_json::from_value(json!({
+        "h264": {"known":{"width":1280,"height":720}}, "h265":"unknown"
+    }))
+    .unwrap();
+    assert!(!old.h264_origin_unmarked && !old.h265_origin_unmarked);
+}
+
+#[tokio::test]
+async fn only_the_affected_round_and_aggregate_keep_the_origin_mark() {
+    let mut middle = unmarked_avc("960x720");
+    middle["data"]["data"][0]["stream_url"]["extra"] = json!({"width":1440,"height":1088});
+    let (base, server) = mock_server(vec![
+        guest("a"),
+        mock_response(200, &dual_stream("960x720", "960x720").to_string(), false),
+        guest("b"),
+        mock_response(200, &middle.to_string(), false),
+        guest("c"),
+        mock_response(200, &dual_stream("1440x1088", "960x720").to_string(), false),
+    ])
+    .await;
+    let info = check(&DouyinParser::new(), &base, RequestSource::ManualStart).await;
+    let diag = info.diagnostics.as_ref().unwrap();
+    assert_eq!(diag.selected_round, 3);
+    assert_eq!(
+        diag.rounds
+            .iter()
+            .map(|r| r.codec_resolutions.h264_origin_unmarked)
+            .collect::<Vec<_>>(),
+        [false, true, false]
+    );
+    assert!(info.stream_quality.codec_resolutions.h264_origin_unmarked);
+    assert_eq!(server.await.unwrap().len(), 6);
 }
 
 #[tokio::test]

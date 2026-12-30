@@ -42,19 +42,24 @@ test('only a measured short side of 720 or less with a higher source and origina
   assert.match(helpers.qualityWarning('主播', portrait), /主播.*1440×1088.*3 次.*720×1280.*H\.265/)
 })
 
-test('task tooltip distinguishes actual dimensions, source, saved preferences and unknown output', async () => {
+function qualityRenderer() {
   const { descriptor } = parse(read('components/TaskQuality.vue'))
   const script = compileScript(descriptor, { id: 'quality', inlineTemplate: true })
   const component = evaluate(script.content, { ...dependencies, '@element-plus/icons-vue': {
     WarningFilled: { render: () => null },
   } }).default
-  async function render(quality) {
+  return async function render(quality) {
     const app = vue.createSSRApp(component, { quality })
     app.component('el-tooltip', { render() { return vue.h('div', [this.$slots.default(), this.$slots.content()]) } })
     app.component('el-icon', { render: () => null })
     app.component('el-dialog', { render() { return vue.h('section', this.$slots.default()) } })
     return renderToString(app)
   }
+}
+
+const render = qualityRenderer()
+
+test('task tooltip distinguishes actual dimensions, source, saved preferences and unknown output', async () => {
   const html = await render(quality)
   for (const text of ['limited', '原画', '优先 H.265', '1440×1088', '960×720', 'H.264', '18.012 FPS', '3 次']) {
     assert.ok(html.includes(text), text)
@@ -138,6 +143,42 @@ test('task tooltip distinguishes actual dimensions, source, saved preferences an
   assert.match(badge(original720), /原画.*limited.*960×720/)
   const noDimensions = await render({ ...quality, video: null, selected_tier: 'SD2', highest_tier: 'HD1' })
   assert.match(badge(noDimensions), /高清.*分辨率未知/)
+})
+
+test('origin footnotes follow the unmarked codec and round, including old selected origins', async () => {
+  const full = { width: 1920, height: 1080 }
+  const hd = { width: 1280, height: 720 }
+  const known = { h264: { known: hd }, h265: { known: full } }
+  const round = { stream_id: 'stream', selected_tier: 'ORIGIN', codec: 'hevc', resolution: full,
+    reason: 'H.265 原画达到推流分辨率，按偏好选用', outcome: '首次获取', codec_resolutions: known }
+  const show = async (rounds, video_codec = 'prefer_h265') => {
+    const html = await render({ ...quality, video_codec, source: full, selected_tier: 'ORIGIN',
+      video: { codec: 'H.265', resolution: full }, codec_resolutions: rounds[0].codec_resolutions,
+      diagnostics: { selected_round: 1, rounds, stop_reason: '已达到推流分辨率' } })
+    return html.replace(/<!--[\s\S]*?-->/g, '').split('class="quality-history"')
+  }
+  const unmarked = { ...round, codec_resolutions: { ...known, h264_origin_unmarked: true } }
+  const [tooltip, panel] = await show([unmarked, round])
+  assert.match(tooltip, /1280×720<sup[^>]*>\*<\/sup>/)
+  assert.match(tooltip, /仅统计已标注档位/)
+  assert.match(panel, /实际录制.*1920×1080.*H\.265/s)
+  assert.match(panel, /1280×720<sup[^>]*>\*<\/sup>.*1920×1080<\/td>.*原画 H\.265/s)
+  assert.equal(panel.match(/<sup/g)?.length, 1)
+  assert.match(panel, /H\.264 原画未标注分辨率.*请以实际录制为准/)
+  assert.match(panel, /按偏好选用/)
+
+  const legacy = { ...round, codec: 'h264', resolution: null }
+  const [legacyHover, legacyPanel] = await show([legacy], 'auto')
+  assert.match(legacyHover, /1280×720<sup/)
+  assert.match(legacyPanel, /1280×720<sup/)
+  const hevc = { ...round, codec_resolutions: { ...known, h265_origin_unmarked: true } }
+  assert.match((await show([hevc]))[1], /1920×1080<sup.*H\.265 原画未标注分辨率/s)
+  assert.doesNotMatch((await show([hevc], 'h264_only')).join(''), /<sup|原画未标注分辨率/)
+  for (const plain of [round, { ...legacy, selected_tier: 'HD1' },
+    { ...unmarked, codec_resolutions: { ...unmarked.codec_resolutions, h264: 'unknown' } },
+    { ...unmarked, codec_resolutions: { ...unmarked.codec_resolutions, h264: 'not_provided' } }]) {
+    assert.doesNotMatch((await show([plain])).join(''), /<sup|原画未标注分辨率/)
+  }
 })
 
 test('one warning per capture even if the start reply is late, segments rotate or recovery repeats', async () => {

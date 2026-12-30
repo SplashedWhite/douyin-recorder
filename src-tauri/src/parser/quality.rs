@@ -44,6 +44,12 @@ impl Resolution {
     fn rank(self) -> (u32, u32) {
         (self.short(), self.width.max(self.height))
     }
+
+    fn covers(self, source: Self) -> bool {
+        let (short, long) = self.rank();
+        let (source_short, source_long) = source.rank();
+        short >= source_short && long >= source_long
+    }
 }
 
 // A stream can have a known codec without a usable resolution. Keep that
@@ -71,17 +77,30 @@ impl AdvertisedResolution {
 pub(crate) struct CodecResolutions {
     pub h264: AdvertisedResolution,
     pub h265: AdvertisedResolution,
+    // A known maximum from another tier must not hide a missing origin label.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub h264_origin_unmarked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub h265_origin_unmarked: bool,
 }
 
 impl CodecResolutions {
-    fn observe(&mut self, codec: Option<&str>, resolution: Option<Resolution>) {
-        let highest = match codec {
-            Some("h264") => &mut self.h264,
-            Some("hevc") => &mut self.h265,
+    fn observe(&mut self, codec: Option<&str>, tier: &str, resolution: Option<Resolution>) {
+        let (highest, unmarked) = match codec {
+            Some("h264") => (&mut self.h264, &mut self.h264_origin_unmarked),
+            Some("hevc") => (&mut self.h265, &mut self.h265_origin_unmarked),
             _ => return,
         };
+        *unmarked |= tier == "origin" && resolution.is_none();
         highest
             .include(resolution.map_or(AdvertisedResolution::Unknown, AdvertisedResolution::Known));
+    }
+
+    fn include(&mut self, other: Self) {
+        self.h264.include(other.h264);
+        self.h265.include(other.h265);
+        self.h264_origin_unmarked |= other.h264_origin_unmarked;
+        self.h265_origin_unmarked |= other.h265_origin_unmarked;
     }
 }
 
@@ -111,12 +130,7 @@ impl StreamQuality {
     }
 
     pub(super) fn include_offers_from(&mut self, other: Self) {
-        self.codec_resolutions
-            .h264
-            .include(other.codec_resolutions.h264);
-        self.codec_resolutions
-            .h265
-            .include(other.codec_resolutions.h265);
+        self.codec_resolutions.include(other.codec_resolutions);
         let seen = [self.highest_tier, other.highest_tier];
         self.highest_tier = QUALITIES
             .iter()
@@ -202,14 +216,28 @@ pub(super) fn select_stream(
         return first;
     };
     let (url, mut spec) = streams.select(preferred, video_codec);
+    // Only override the missing-size fallback within this response. The
+    // source can be supplied by the primary group alone. Do not infer the
+    // size of the AVC origin from a lower tier or change cross-round ranking.
+    let prefer_source_hevc = preferred == "ORIGIN"
+        && video_codec == VideoCodecPreference::PreferH265
+        && first.1.sdk_key == "origin"
+        && first.1.codec == Some("h264")
+        && first.1.resolution.is_none()
+        && spec.sdk_key == "origin"
+        && spec.codec == Some("hevc")
+        && matches!((spec.resolution, first.1.source.or(spec.source)),
+            (Some(size), Some(source)) if size.covers(source));
     let compare_tier = preferred != "ORIGIN" && spec.tier_order != first.1.tier_order;
     let better = if compare_tier {
         spec.tier_order < first.1.tier_order
     } else {
-        spec.better_than(first.1, video_codec)
+        prefer_source_hevc || spec.better_than(first.1, video_codec)
     };
     if !url.is_empty() && !first.0.is_empty() {
-        let reason = if compare_tier {
+        let reason = if prefer_source_hevc {
+            "H.265 原画达到推流分辨率，按偏好选用"
+        } else if compare_tier {
             "优先匹配所选档位"
         } else if better {
             spec.comparison_reason(first.1, video_codec)
@@ -320,7 +348,7 @@ impl StreamUrl {
             let codec = codec_name(params.get("VCodec").unwrap_or(&option["v_codec"]));
             let resolution = Resolution::parse(&params["resolution"])
                 .or_else(|| Resolution::parse(&option["resolution"]));
-            codec_resolutions.observe(codec, resolution);
+            codec_resolutions.observe(codec, metadata_key, resolution);
             let spec = StreamQuality {
                 source,
                 stream_field: "stream_url",

@@ -10,9 +10,12 @@
       </dl>
       <dl class="quality-details" aria-label="抖音接口返回的画质">
         <dt>主播推流（接口标注）</dt><dd>{{ quality.source ? dimensions(quality.source) : '未提供' }}</dd>
-        <dt>H.264 最高分辨率</dt><dd>{{ highestResolution(quality, 'h264') }}</dd>
-        <dt>H.265 最高分辨率</dt><dd>{{ highestResolution(quality, 'h265') }}</dd>
+        <template v-for="codec in codecs" :key="codec">
+          <dt>{{ codecLabels[codec] }} 最高分辨率</dt>
+          <dd>{{ highestResolution(quality, codec) }}<sup v-if="summaryMarks.includes(codec)" class="origin-mark">*</sup></dd>
+        </template>
         <dt>画质获取次数</dt><dd>{{ quality.attempts }} 次</dd>
+        <dd v-if="summaryMarks.length" class="origin-hint">* 原画未标注分辨率，仅统计已标注档位。</dd>
       </dl>
       <dl class="quality-details" aria-label="实际录制参数">
         <dt>实际录制分辨率</dt><dd>{{ video ? dimensions(video.resolution) : '未检测到' }}</dd>
@@ -77,7 +80,8 @@
             <th scope="row">第 {{ i + 1 }} 次</th>
             <td v-for="codec in codecs" :key="codec" :class="{ unavailable: typeof round.codec_resolutions[codec] !== 'object' }">
               <span v-if="codec === 'h265' && quality.video_codec === 'h264_only'" title="仅 H.264 模式" aria-label="仅 H.264 模式">—</span>
-              <template v-else>{{ highestResolution({ video_codec: quality.video_codec, codec_resolutions: round.codec_resolutions }, codec) }}</template>
+              <template v-else>{{ highestResolution({ video_codec: quality.video_codec, codec_resolutions: round.codec_resolutions }, codec) }}<sup
+                v-if="markRound(round, codec)" class="origin-mark">*</sup></template>
             </td>
             <td v-if="round.stream_id">{{ tierName(round.selected_tier) }} {{ roundCodec(round) }}</td>
             <td v-else class="failed">{{ round.outcome }}</td>
@@ -89,6 +93,7 @@
       <div class="decision">
         <p><strong v-if="diagnostics.rounds.length > 1">采用第 {{ diagnostics.selected_round }} 次</strong>{{ diagnostics.stop_reason }}。</p>
         <span>共 {{ diagnostics.rounds.length }} 次，{{ diagnostics.elapsed_ms }} ms</span>
+        <p v-if="markedCodecs" class="origin-note">* {{ markedCodecs }} 原画未标注分辨率，表中仅统计已标注的档位，请以实际录制为准。</p>
       </div>
       <details class="requests">
         <summary>请求明细</summary>
@@ -130,7 +135,28 @@ function tierName(tier: string | null) {
 const selectedTier = computed(() => tierName(props.quality.selected_tier))
 const codecNames = { auto: '自动', prefer_h265: '优先 H.265', h264_only: '仅 H.264' }
 const codecs = ['h264', 'h265'] as const
+type Codec = typeof codecs[number]
+const codecLabels = { h264: 'H.264', h265: 'H.265' }
 const diagnostics = computed(() => props.quality.diagnostics)
+function markRound(round: QualityRound, codec: Codec) {
+  if (codec === 'h265' && props.quality.video_codec === 'h264_only') return false
+  const offers = round.codec_resolutions
+  if (typeof offers[codec] !== 'object') return false
+  // Older rounds only identify the selected stream. Never infer missing
+  // metadata for the other codec from the measured recording size.
+  return offers[`${codec}_origin_unmarked`] ??
+    (round.selected_tier === 'ORIGIN' && round.resolution === null &&
+      round.codec === (codec === 'h265' ? 'hevc' : 'h264'))
+}
+const markedRounds = computed(() =>
+  codecs.filter(codec => diagnostics.value?.rounds.some(round => markRound(round, codec))))
+const markedCodecs = computed(() => markedRounds.value.map(codec => codecLabels[codec]).join(' 和 '))
+const summaryMarks = computed(() => {
+  const offers = props.quality.codec_resolutions
+  return codecs.filter(codec => typeof offers?.[codec] === 'object' &&
+    !(codec === 'h265' && props.quality.video_codec === 'h264_only') &&
+    (offers[`${codec}_origin_unmarked`] ?? markedRounds.value.includes(codec)))
+})
 const selectedRound = computed(() => {
   const data = diagnostics.value
   return data?.rounds[data.selected_round - 1]
@@ -218,6 +244,18 @@ function roundDescription(round: QualityRound) {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
+.origin-mark {
+  margin-left: 1px;
+  font-size: 0.85em;
+  line-height: 0;
+  vertical-align: super;
+}
+.quality-details .origin-hint {
+  grid-column: 1 / -1;
+  text-align: left;
+  color: #d5d5d8;
+  font-size: 11px;
+}
 .quality-note { margin-top: 6px; color: #ffd08b; }
 
 .quality-action {
@@ -304,6 +342,11 @@ function roundDescription(round: QualityRound) {
 }
 .decision strong { margin-right: 12px; }
 .decision span { color: var(--muted); }
+.origin-note {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--muted);
+}
 .requests { border-top: 1px solid var(--rule); }
 .requests summary {
   padding: 11px 0;

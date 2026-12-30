@@ -30,6 +30,13 @@ export interface Resolution {
 
 export type AdvertisedResolution = 'not_provided' | 'unknown' | { known: Resolution }
 
+export interface CodecResolutions {
+  h264: AdvertisedResolution
+  h265: AdvertisedResolution
+  h264_origin_unmarked?: boolean
+  h265_origin_unmarked?: boolean
+}
+
 export interface QualityRound {
   request_id: string
   session_id: string | null
@@ -39,7 +46,7 @@ export interface QualityRound {
   http_status: number | null
   session_http_status: number | null
   elapsed_ms: number
-  codec_resolutions: NonNullable<RecordingQuality['codec_resolutions']>
+  codec_resolutions: CodecResolutions
   selected_tier: string | null
   codec: string | null
   resolution: Resolution | null
@@ -60,7 +67,7 @@ export interface RecordingQuality {
   selected_tier: string | null
   highest_tier: string | null
   video_codec: AppSettings['video_codec']
-  codec_resolutions: { h264: AdvertisedResolution; h265: AdvertisedResolution } | null
+  codec_resolutions: CodecResolutions | null
   source: Resolution | null
   attempts: number
   diagnostics?: QualityDiagnostics | null
